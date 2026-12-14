@@ -46,7 +46,7 @@ Press <kbd>Esc</kbd> at any moment and every key is yours again.
 
 <div align="center">
 
-`░▒▓█` &nbsp; **OVERVIEW** &nbsp; `█▓▒░`
+░▒▓█ &nbsp;&nbsp; <b>I</b> &nbsp;&nbsp; █▓▒░
 
 </div>
 
@@ -54,20 +54,20 @@ Press <kbd>Esc</kbd> at any moment and every key is yours again.
 
 ClaudeDo is a small window for Windows that waits on top, out of the taskbar, until you call it. You give it a task in plain words. Claude looks at the screen, clicks, scrolls and types, step by step, until the task is done. Meanwhile ClaudeDo steps aside and draws a line around the screen with the step it is at.
 
-| | |
+| &nbsp; | What it does |
 |:--|:--|
-| **One task at a time** | Each task runs in a process of its own. <kbd>Esc</kbd> ends it, and everything it started, at once. |
-| **Talk instead of type** | <kbd>End</kbd> starts and stops the microphone. Speech becomes text on the PC itself with whisper.cpp, and the text appears while you talk. The sound never leaves the PC and is never saved. |
-| **A vault for logins** | Logins are sealed with Windows DPAPI and, if you set one, a vault password. Claude only ever gets their names. When Claude needs one, ClaudeDo types it itself: the user name and password never reach Claude, a chat or the log. |
+| **One&nbsp;task&nbsp;at&nbsp;a&nbsp;time** | Each task runs in a process of its own. <kbd>Esc</kbd> ends it, and everything it started, at once. |
+| **Talk&nbsp;instead&nbsp;of&nbsp;type** | <kbd>End</kbd> starts and stops the microphone. Speech becomes text on the PC itself with whisper.cpp, and the text appears while you talk. The sound never leaves the PC and is never saved. |
+| **A&nbsp;vault&nbsp;for&nbsp;logins** | Logins are sealed with Windows DPAPI and, if you set one, a vault password. Claude only ever gets their names. When Claude needs one, ClaudeDo types it itself: the user name and password never reach Claude, a chat or the log. |
 | **1Password** | Linked once, ClaudeDo asks the 1Password CLI for one field at the moment it types it, and keeps nothing. |
-| **Rules of your own** | Standing instructions for Claude, a choice of model and effort, and switches for PowerShell, files, system tools and web search. |
-| **Made to be looked at** | Six colour themes and seven moving ASCII backgrounds, under a title set in a TheDraw font from the DOS art scene. |
+| **Rules&nbsp;of&nbsp;your&nbsp;own** | Standing instructions for Claude, a choice of model and effort, and switches for PowerShell, files, system tools and web search. |
+| **Made&nbsp;to&nbsp;be&nbsp;looked&nbsp;at** | Six colour themes and seven moving ASCII backgrounds, under a title set in a TheDraw font from the DOS art scene. |
 
 <br>
 
 <div align="center">
 
-`░▒▓█` &nbsp; **KEYS** &nbsp; `█▓▒░`
+░▒▓█ &nbsp;&nbsp; <b>II</b> &nbsp;&nbsp; █▓▒░
 
 </div>
 
@@ -75,9 +75,7 @@ ClaudeDo is a small window for Windows that waits on top, out of the taskbar, un
 
 ```text
    ╔════════════╗        ╔════════════╗        ╔════════════╗
-   ║            ║        ║            ║        ║            ║
    ║    HOME    ║        ║    END     ║        ║    ESC     ║
-   ║            ║        ║            ║        ║            ║
    ╚════════════╝        ╚════════════╝        ╚════════════╝
     show or hide          start and             stop the task
     the window            stop talking          and all it started
@@ -89,7 +87,7 @@ ClaudeDo is a small window for Windows that waits on top, out of the taskbar, un
 
 <div align="center">
 
-`░▒▓█` &nbsp; **HOW IT WORKS** &nbsp; `█▓▒░`
+░▒▓█ &nbsp;&nbsp; <b>III</b> &nbsp;&nbsp; █▓▒░
 
 </div>
 
@@ -122,7 +120,7 @@ Every step Claude asks for is weighed by `claudedo.exe` before it runs: what the
 
 <div align="center">
 
-`░▒▓█` &nbsp; **SAFETY** &nbsp; `█▓▒░`
+░▒▓█ &nbsp;&nbsp; <b>IV</b> &nbsp;&nbsp; █▓▒░
 
 </div>
 
@@ -140,25 +138,22 @@ Every step Claude asks for is weighed by `claudedo.exe` before it runs: what the
 
 <div align="center">
 
-`░▒▓█` &nbsp; **REQUIREMENTS** &nbsp; `█▓▒░`
+░▒▓█ &nbsp;&nbsp; <b>V</b> &nbsp;&nbsp; █▓▒░
 
 </div>
 
 ## Requirements
 
-| To run | |
-|:--|:--|
-| **Windows** | 10 or 11, 64-bit, with the WebView2 runtime (part of Windows 11) |
-| **Node.js** | 18.14 or newer, on the `PATH` |
-| **Windows-MCP** | installed as a [uv](https://docs.astral.sh/uv/) tool with `uv tool install windows-mcp`, so that `%USERPROFILE%\.local\bin\windows-mcp.exe` exists |
-| **Claude** | an account that can use Claude Code. ClaudeDo has a sign-in of its own (Settings, Sign in), apart from any other Claude Code on the PC |
-| **Speech** | a processor with AVX2 |
-
-| To build | |
-|:--|:--|
-| **Rust** | stable, with the MSVC toolchain |
-| **C++** | Visual Studio 2022 Build Tools with "Desktop development with C++", which brings CMake |
-| **Tauri CLI** | version 2: `cargo install tauri-cli --version "^2"` |
+| For | What | Version and notes |
+|:--|:--|:--|
+| **Running** | Windows | 10 or 11, 64-bit, with the WebView2 runtime (part of Windows 11) |
+| | Node.js | 18.14 or newer, on the `PATH` |
+| | Windows&#8209;MCP | installed as a [uv](https://docs.astral.sh/uv/) tool with `uv tool install windows-mcp`, so that `%USERPROFILE%\.local\bin\windows-mcp.exe` exists |
+| | Claude | an account that can use Claude Code. ClaudeDo has a sign-in of its own (Settings, Sign in), apart from any other Claude Code on the PC |
+| | Speech | a processor with AVX2 |
+| **Building** | Rust | stable, with the MSVC toolchain |
+| | C++ | Visual Studio 2022 Build Tools with "Desktop development with C++", which brings CMake |
+| | Tauri&nbsp;CLI | version 2: `cargo install tauri-cli --version "^2"` |
 
 Claude Code itself comes along with the Claude Agent SDK in `engine/node_modules`.
 
@@ -166,7 +161,7 @@ Claude Code itself comes along with the Claude Agent SDK in `engine/node_modules
 
 <div align="center">
 
-`░▒▓█` &nbsp; **BUILD** &nbsp; `█▓▒░`
+░▒▓█ &nbsp;&nbsp; <b>VI</b> &nbsp;&nbsp; █▓▒░
 
 </div>
 
@@ -223,7 +218,7 @@ The last one serves the window with made-up data at `http://localhost:4320`, so 
 
 <div align="center">
 
-`░▒▓█` &nbsp; **LAYOUT** &nbsp; `█▓▒░`
+░▒▓█ &nbsp;&nbsp; <b>VII</b> &nbsp;&nbsp; █▓▒░
 
 </div>
 
@@ -249,13 +244,13 @@ Your data stays in `%APPDATA%\com.claudedo.app`: the settings, the chats, the se
 
 <div align="center">
 
-`░▒▓█` &nbsp; **CREDITS** &nbsp; `█▓▒░`
+░▒▓█ &nbsp;&nbsp; <b>VIII</b> &nbsp;&nbsp; █▓▒░
 
 </div>
 
 ## Third-party
 
-| | | |
+| Project | Used for | License |
 |:--|:--|:--|
 | [whisper.cpp](https://github.com/ggml-org/whisper.cpp) | speech recognition | MIT |
 | Whisper "small" model | by OpenAI | MIT |
@@ -272,9 +267,7 @@ No license has been chosen yet. Until one is added, all rights are reserved.
 
 <div align="center">
 
-```text
-░▒▓██████████████████████████████████████████████████████▓▒░
-```
+░▒▓████████████████████████████████████▓▒░
 
 <sub>ClaudeDo is unofficial and not affiliated with Anthropic.</sub>
 
