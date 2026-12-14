@@ -21,6 +21,7 @@ Press <kbd>Esc</kbd> at any moment and every key is yours again.
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%20%C2%B7%2011-9146ff?style=for-the-badge&labelColor=0c0914)
 ![Tauri](https://img.shields.io/badge/built%20with-Tauri%202-9146ff?style=for-the-badge&labelColor=0c0914)
 ![Rust](https://img.shields.io/badge/core-Rust-9146ff?style=for-the-badge&labelColor=0c0914)
+[![License](https://img.shields.io/badge/license-MIT-9146ff?style=for-the-badge&labelColor=0c0914)](LICENSE)
 <br>
 ![Claude Agent SDK](https://img.shields.io/badge/engine-Claude%20Agent%20SDK-b592ff?style=for-the-badge&labelColor=0c0914)
 ![whisper.cpp](https://img.shields.io/badge/speech-whisper.cpp%2C%20on%20the%20PC-b592ff?style=for-the-badge&labelColor=0c0914)
@@ -261,7 +262,7 @@ Your data stays in `%APPDATA%\com.claudedo.app`: the settings, the chats, the se
 
 ## License
 
-No license has been chosen yet. Until one is added, all rights are reserved.
+ClaudeDo's own code is released under the [MIT License](LICENSE). The parts made by others keep their own licenses, as listed under [Third-party](#third-party): whisper.cpp in `src-tauri\vendor` carries its own `LICENSE`, and the Claude Agent SDK and Claude Code, which `npm ci` fetches, fall under Anthropic's terms.
 
 <br>
 
