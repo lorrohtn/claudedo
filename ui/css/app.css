@@ -1,0 +1,604 @@
+/* The ClaudeDo window. It takes its manners from the Claude app: quiet
+   surfaces, round corners, a sans for the window and, for what Claude says,
+   the typeface the Claude app calls "Dyslexic friendly". Nearly everything is
+   matte: flat fills and hairline borders. Only the strong buttons are lit a
+   little from above. Every colour comes from the theme (themes.js): one colour
+   in ten tones (--tone-0 to --tone-9), with the surfaces tinted to match. */
+
+.shell {
+  position: relative;
+  isolation: isolate;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: 40px auto minmax(0, 1fr) auto 26px;
+  width: 100vw;
+  height: 100vh;
+  overflow: hidden;
+  background: var(--ink);
+}
+
+/* In a browser there is no window around the page: draw one on a dark desk. */
+.preview body { display: grid; place-items: center; background: #050308; }
+.preview .shell { width: 420px; height: 620px; max-height: 100vh; border: 1px solid var(--line); border-radius: 9px; }
+
+.field { position: absolute; inset: 0; z-index: -1; width: 100%; height: 100%; }
+
+.view { min-height: 0; }
+
+.icon { display: block; flex: none; }
+
+/* ---------- top bar: the handle the window is dragged by ---------- */
+
+.bar { display: flex; align-items: center; gap: 2px; padding: 0 8px; }
+.bar__left:empty { display: none; }
+.bar__title { flex: 1; min-width: 0; align-self: stretch; padding: 0 6px; overflow: hidden; color: var(--soft); font-weight: 500; line-height: 40px; white-space: nowrap; text-overflow: ellipsis; }
+.bar__right, .bar__actions { display: flex; align-items: center; gap: 2px; }
+.bar__actions:empty { display: none; }
+
+/* ---------- buttons ---------- */
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  height: 30px;
+  padding: 0 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+  color: var(--text);
+  font-weight: 500;
+  white-space: nowrap;
+  transition: background-color var(--ease), border-color var(--ease);
+}
+
+.btn:hover { border-color: var(--line-hi); background: var(--panel-hi); }
+.btn--primary, .btn--primary:hover { border-color: transparent; }
+/* the one strong button: its accent lit a little from above, in the tones of the theme */
+.btn--primary { background: linear-gradient(180deg, var(--accent-up), var(--accent) 55%, var(--tone-4)); box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.16); color: var(--on-accent); }
+.btn--primary:hover { background: linear-gradient(180deg, var(--accent-hi), var(--accent-up) 55%, var(--accent)); }
+/* a second button beside a line of text */
+.btn--small { height: 26px; padding: 0 10px; font-size: 12px; }
+/* it has been pressed once and asks: really? */
+.btn--armed, .btn--armed:hover { border-color: color-mix(in srgb, var(--stop) 55%, var(--line)); color: var(--stop); }
+
+.icon-btn {
+  display: grid;
+  place-items: center;
+  flex: none;
+  min-width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  color: var(--dim);
+  transition: background-color var(--ease), color var(--ease);
+}
+
+.icon-btn:hover { background: var(--panel-hi); color: var(--text); }
+.icon-btn--armed, .icon-btn--armed:hover { padding: 0 9px; background: var(--panel); color: var(--stop); font-weight: 500; }
+/* the vault is locked: Claude cannot use a login until that is undone */
+.icon-btn--warn, .icon-btn--warn:hover { color: var(--stop); }
+.icon-btn[hidden] { display: none; }
+
+/* a button that cannot be used right now: there to be read, not pressed */
+.btn:disabled, .icon-btn:disabled { opacity: 0.55; pointer-events: none; }
+
+/* a key of the keyboard, shown as its cap */
+.key { padding: 1px 8px; border: 1px solid var(--line-hi); border-radius: 6px; background: var(--panel-hi); font-size: 12px; font-weight: 500; }
+/* the one key that stops Claude */
+.key--stop { border-color: color-mix(in srgb, var(--stop) 55%, var(--line)); color: var(--stop); }
+
+/* ---------- the name: above every view, always in the same place ---------- */
+
+.mast { padding: 8px var(--gap) 12px; }
+/* The title keeps the lighting of the font it is set in, with its two blues
+   turned into tones of the theme: a deep tone for the letters and a bright one
+   where the light catches. Each runs from its lit tone at the top to its shade
+   at the bottom (wordmark.js). `none` is what a shade fades into. */
+.mark {
+  --mark-deep-lit: var(--tone-3);
+  --mark-deep: var(--tone-2);
+  --mark-deep-shade: var(--tone-1);
+  --mark-bright-lit: var(--tone-7);
+  --mark-bright: var(--tone-5);
+  --mark-bright-shade: var(--tone-4);
+  --mark-none: var(--ink);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  justify-items: center;
+  /* a press on the letters is a press on the strip they stand in, which the window is dragged by */
+  pointer-events: none;
+}
+.mark__ruler { justify-self: stretch; height: 0; }
+.mark svg { display: block; width: 0; height: 0; }
+
+/* ---------- home: what it is for, the card a chat starts in, every earlier chat ---------- */
+
+.home { display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto auto minmax(0, 1fr); height: 100%; }
+
+.lede { padding: 2px var(--gap) 20px; color: var(--dim); text-align: center; text-wrap: balance; }
+
+/* a part Claude needs is missing: said above the card, before a task is typed */
+.notice {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: calc(100% - 24px);
+  margin: 0 12px 8px;
+  padding: 8px 12px;
+  border: 1px solid var(--line-hi);
+  border-radius: 12px;
+  background: var(--panel);
+  color: var(--soft);
+  font-size: 12px;
+  line-height: 17px;
+  text-align: left;
+  transition: background-color var(--ease), color var(--ease);
+}
+
+.notice[hidden] { display: none; }
+.notice:hover { background: var(--panel-hi); color: var(--text); }
+.notice__text { flex: 1; min-width: 0; }
+.notice__go { flex: none; color: var(--accent-hi); font-weight: 500; }
+
+.chats { overflow-y: auto; margin-top: 4px; padding: 0 8px 8px; }
+.day { padding: 10px 10px 4px; color: var(--dim); font-size: 12px; line-height: 16px; }
+
+.chatrow {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 8px;
+  color: var(--soft);
+  text-align: left;
+  transition: background-color var(--ease), color var(--ease);
+}
+
+.chatrow__title { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.chatrow__time { color: var(--dim); font-size: 12px; font-variant-numeric: tabular-nums; }
+.chatrow__time--live { color: var(--accent-hi); }
+.chatrow:hover, .chatrow:focus-visible { background: var(--panel); color: var(--text); }
+.chatrow:focus-visible { outline-offset: -2px; }
+
+.empty { padding: 10px; color: var(--dim); }
+
+/* ---------- chat ---------- */
+
+.chat { display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) auto; height: 100%; }
+
+.log { overflow-y: auto; padding: 14px var(--gap) 20px; user-select: text; }
+/* The lines of the chat. Their own box, so the page can tell when the chat
+   grows taller apart from when the room for it changes. */
+.log__flow { display: flex; flex-direction: column; gap: 16px; }
+/* What scrolls up towards the name fades out before it gets there, instead of
+   being cut off through the middle of a line. At rest nothing stands in the fade. */
+.log, .settings {
+  -webkit-mask-image: linear-gradient(to bottom, transparent, #000 14px);
+  mask-image: linear-gradient(to bottom, transparent, #000 14px);
+}
+.log__flow > * { flex: none; }
+.log:focus-visible { outline-offset: -2px; }
+
+.msg { white-space: pre-wrap; overflow-wrap: anywhere; }
+.msg--user { align-self: flex-end; max-width: 88%; padding: 8px 12px; border-radius: 14px; background: var(--panel); font-size: 14px; line-height: 21px; }
+/* this typeface is drawn large and wide: at this size it stands as tall as the user's own lines */
+.msg--claude { font: 400 13.5px / 23px var(--font-read); }
+
+/* ---------- what Claude writes is markdown: titles, bold, lists, code, tables ---------- */
+
+/* its blocks break their own lines */
+.md { white-space: normal; }
+/* a quote comes with margins of the browser's; this stands before the lines
+   below, so the room they put between two blocks still counts for a quote */
+.md__quote { margin: 0; }
+.md > * + *, .md__quote > * + * { margin-top: 10px; }
+.md li + li, .md li > * + * { margin-top: 4px; }
+.md__plain { white-space: pre-wrap; }
+
+/* The page asks for no made-up bold or slanted letters, so these come from
+   the typeface's own bold and italic files. */
+.md strong { font-weight: 700; }
+.md em { font-style: italic; }
+.md del { color: var(--dim); }
+
+/* A title is bold, and only the two highest levels are larger: this typeface
+   is drawn wide, and a big title would fill the window by itself. */
+.md__h { font-weight: 700; }
+.md > .md__h:not(:first-child) { margin-top: 18px; }
+.md__h[data-level="1"] { font-size: 16.5px; line-height: 27px; }
+.md__h[data-level="2"] { font-size: 15px; line-height: 25px; }
+
+.md__list { padding-left: 24px; }
+ul.md__list { list-style: disc; }
+ol.md__list { list-style: decimal; }
+.md__list ul.md__list { list-style: circle; }
+.md__list > li::marker { color: var(--dim); }
+
+/* a command, a path, a name: in the typeface of a terminal. Weight 350, as in
+   the list of steps: light on dark this typeface reads heavier than it is. */
+.md__code, .md__pre { font: 350 12.5px / 19px var(--font-mono); }
+.md__code { padding: 1px 5px; border-radius: 5px; background: var(--panel-hi); white-space: pre-wrap; }
+.md__pre { overflow-x: auto; padding: 8px 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); white-space: pre; }
+.md__pre code { font: inherit; }
+
+.md__quote { padding-left: 10px; border-left: 2px solid var(--line-hi); color: var(--soft); }
+.md__rule { height: 1px; background: var(--line); }
+
+/* a table wider than the window scrolls sideways by itself */
+.md__scroll { overflow-x: auto; }
+.md__table { border-collapse: collapse; font-size: 12.5px; line-height: 20px; }
+.md__table th, .md__table td { padding: 4px 14px 4px 0; border-bottom: 1px solid var(--line); font-weight: 400; text-align: left; vertical-align: top; }
+.md__table th { color: var(--soft); font-weight: 700; }
+.md__table th:last-child, .md__table td:last-child { padding-right: 0; }
+.md__table [data-align="right"] { text-align: right; }
+.md__table [data-align="center"] { text-align: center; }
+
+/* where a link goes: shown, not followed */
+.md__url { color: var(--dim); }
+
+.note { color: var(--dim); font-size: 12px; line-height: 18px; }
+.note--bad { color: var(--stop); }
+
+/* what Claude did, folded away under one line */
+.steps { margin-top: -6px; color: var(--dim); font-size: 12px; line-height: 18px; }
+.steps summary { display: inline-flex; align-items: center; gap: 4px; margin-left: -4px; padding: 2px 8px 2px 2px; border-radius: 6px; cursor: pointer; list-style: none; transition: background-color var(--ease), color var(--ease); }
+.steps summary::-webkit-details-marker { display: none; }
+.steps summary:hover { background: var(--panel); color: var(--text); }
+.steps summary .icon { transition: transform var(--ease); }
+.steps[open] summary .icon { transform: rotate(90deg); }
+.steps ol { display: grid; gap: 2px; margin: 6px 0 2px 4px; padding-left: 10px; border-left: 1px solid var(--line); }
+
+.step { display: grid; grid-template-columns: 3ch 76px minmax(0, 1fr); gap: 0 8px; }
+.step__n { text-align: right; font-variant-numeric: tabular-nums; }
+/* weight 350: this typeface reads heavier than it is when it is light on dark */
+.step__tool { overflow: hidden; color: var(--soft); font: 350 11.5px / 18px var(--font-mono); white-space: nowrap; text-overflow: ellipsis; }
+.step__detail { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.step--failed .step__tool, .step--failed .step__detail { color: var(--stop); }
+
+/* ---------- the card you type in ---------- */
+
+.composer {
+  display: grid;
+  gap: 6px;
+  margin: 0 12px 8px;
+  padding: 12px 10px 10px 14px;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: var(--panel);
+  transition: border-color var(--ease);
+}
+
+.composer:focus-within { border-color: var(--line-hi); box-shadow: 0 0 0 3px rgb(var(--accent-rgb) / 0.10); }
+
+.composer textarea {
+  display: block;
+  width: 100%;
+  height: 21px;
+  max-height: 126px;
+  padding-right: 4px;
+  overflow-y: auto;
+  outline: 0;
+  resize: none;
+  font-size: 14px;
+  line-height: 21px;
+  caret-color: var(--accent-hi);
+  user-select: text;
+}
+
+.composer textarea::placeholder { color: var(--dim); }
+
+/* While you talk, what is written down stands in the text in grey. A copy of
+   the text lies over the box, set exactly as the box sets it; the box itself
+   is see-through then and has no scrollbar, so both wrap at the same place.
+   What is written down for good is a lighter grey than the draft that still
+   changes. When you are done, the grey turns white and is the text. */
+.composer__text { position: relative; min-width: 0; }
+.ghost {
+  display: none;
+  position: absolute;
+  inset: 0;
+  padding-right: 4px;
+  overflow: hidden;
+  color: var(--text);
+  font-size: 14px;
+  line-height: 21px;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  pointer-events: none;
+}
+.composer--live .ghost { display: block; }
+.composer--live textarea { overflow-y: hidden; color: transparent; caret-color: transparent; }
+.ghost__said { color: var(--soft); transition: color 0.24s ease; }
+.ghost__draft { color: var(--dim); transition: color 0.24s ease; }
+.composer--settled .ghost__said, .composer--settled .ghost__draft { color: var(--text); }
+.composer__row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+/* the model that will answer: a button that opens the two choices below the row */
+.composer__model { display: inline-flex; align-items: center; gap: 4px; min-width: 0; height: 26px; margin-left: -7px; padding: 0 5px 0 7px; border-radius: 7px; color: var(--dim); font-size: 12px; transition: background-color var(--ease), color var(--ease); }
+.composer__model:hover, .composer__model[aria-expanded="true"] { background: var(--panel-hi); color: var(--text); }
+.composer__model span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* the chevron of the window points right: here it points down, and up while the choices are open */
+.composer__model .icon { flex: none; transform: rotate(90deg); transition: transform var(--ease); }
+.composer__model[aria-expanded="true"] .icon { transform: rotate(-90deg); }
+.composer__model[hidden] { display: none; }
+.composer > .hint { margin-top: 0; }
+
+/* Talking instead of typing: the microphone stands next to Send. While
+   ClaudeDo listens the button is the chosen one and shows a square, and what
+   it hears stands where the model stood: a calm meter, a word and the time.
+   Never the red of the stop: that is for Esc alone. */
+.composer__do { display: flex; flex: none; align-items: center; gap: 6px; }
+.mic { display: grid; place-items: center; flex: none; width: 30px; height: 30px; border-radius: 9px; color: var(--dim); transition: background-color var(--ease), color var(--ease), opacity var(--ease); }
+.mic:hover { background: var(--panel-hi); color: var(--text); }
+.mic[aria-pressed="true"], .mic[aria-pressed="true"]:hover { background: var(--panel-hi); box-shadow: inset 0 0 0 1px var(--line-hi); color: var(--accent-hi); }
+.mic:disabled, .mic:disabled:hover { background: none; color: var(--dim); opacity: 0.4; cursor: default; }
+
+.ear { display: flex; align-items: center; gap: 8px; min-width: 0; height: 26px; overflow: hidden; color: var(--soft); font-size: 12px; white-space: nowrap; }
+.ear[hidden] { display: none; }
+.ear__time { color: var(--dim); font-variant-numeric: tabular-nums; }
+.meter { flex: none; width: 40px; height: 4px; overflow: hidden; border-radius: 2px; background: var(--line); }
+.meter[hidden] { display: none; }
+/* it follows the voice ten times a second, and glides from one height to the next */
+.meter__fill { display: block; width: 100%; height: 100%; border-radius: 2px; background: var(--accent-hi); transform: scaleX(0); transform-origin: left center; transition: transform 0.1s linear; }
+
+.picker { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 6px 12px; margin: 2px 4px 2px 0; padding-top: 10px; border-top: 1px solid var(--line); }
+.picker[hidden] { display: none; }
+.picker__name { color: var(--dim); font-size: 12px; }
+.picker .hint { grid-column: 1 / -1; margin-top: 0; }
+
+.send {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 30px;
+  height: 30px;
+  border-radius: 9px;
+  /* lit a little from above, as the strong buttons are */
+  background: linear-gradient(180deg, var(--accent-up), var(--accent) 55%, var(--tone-4));
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.16);
+  color: var(--on-accent);
+  transition: background-color var(--ease), opacity var(--ease);
+}
+
+.send:hover { background: linear-gradient(180deg, var(--accent-hi), var(--accent-up) 55%, var(--accent)); }
+.send:disabled, .send:disabled:hover { background: var(--accent); opacity: 0.4; cursor: default; }
+
+/* While Claude works, or after the stop, there is nothing to type. */
+.shell[data-run="running"] .composer, .shell[data-run="locked"] .composer { display: none; }
+
+/* ---------- the card that takes the composer's place: working, or stopped ---------- */
+
+.working, .locked {
+  display: none;
+  align-items: center;
+  gap: 12px;
+  margin: 0 12px 8px;
+  padding: 10px 10px 10px 14px;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: var(--panel);
+}
+
+.shell[data-run="running"] .working, .shell[data-run="locked"] .locked { display: flex; }
+
+.dock__text { flex: 1; min-width: 0; }
+.dock__title { font-weight: 500; }
+.dock__more { min-height: 16px; overflow: hidden; color: var(--dim); font-size: 12px; line-height: 16px; text-overflow: ellipsis; }
+.working .dock__more { white-space: nowrap; }
+/* where a stop button would be: the key that does it */
+.dock__stop { display: flex; align-items: center; flex: none; gap: 6px; color: var(--soft); font-size: 12px; }
+
+.locked { border-color: color-mix(in srgb, var(--stop) 55%, var(--line)); }
+.locked .dock__title { color: var(--stop); }
+.locked .dock__more { color: var(--soft); }
+
+/* three squares that take turns: the block letters' way of saying "busy" */
+.pulse { display: flex; flex: none; gap: 3px; }
+.pulse span { width: 5px; height: 5px; background: var(--accent-hi); opacity: 0.25; animation: pulse 1.4s ease-in-out infinite; }
+.pulse span:nth-child(2) { animation-delay: 0.18s; }
+.pulse span:nth-child(3) { animation-delay: 0.36s; }
+
+@keyframes pulse {
+  0%, 70%, 100% { opacity: 0.25; }
+  35% { opacity: 1; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pulse span { opacity: 0.7; animation: none; }
+  .ghost__said, .ghost__draft { transition: none; }
+}
+
+/* ---------- settings ---------- */
+
+.settings { height: 100%; overflow-y: auto; padding: 14px var(--gap) 16px; }
+
+/* It sticks below the fade at the top, so it is always read in full. The
+   place it sticks to is measured from inside the padding of the page, which
+   is as deep as the fade: so 0, or it would lie over the first lines below it. */
+.banner { position: sticky; top: 0; z-index: 1; margin-bottom: 12px; padding: 8px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); color: var(--soft); }
+.banner:empty { display: none; }
+.banner--bad { border-color: color-mix(in srgb, var(--stop) 55%, var(--line)); color: var(--stop); }
+
+.group { padding: 14px 0 16px; border-top: 1px solid var(--line); }
+.group:first-of-type { border-top: 0; padding-top: 0; }
+/* the name of a group in the palest tone of the theme */
+.group__name { margin-bottom: 8px; color: var(--tone-8); font-weight: 500; }
+
+/* while Claude works the settings can be read, not changed */
+.keys:disabled, .seg button:disabled, .switch:disabled { opacity: 0.55; }
+
+.hint { margin-top: 8px; color: var(--dim); font-size: 12px; line-height: 17px; }
+.hint:empty { display: none; }
+.hint--bad { color: var(--stop); }
+.path { overflow-wrap: anywhere; user-select: text; }
+.group > .btn { margin-top: 12px; }
+.actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+
+/* what a task needs, and whether it is on this PC */
+.parts { display: grid; gap: 4px; }
+.part { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 0 16px; }
+.part__state { color: var(--dim); font-size: 12px; }
+.part--bad .part__state { color: var(--stop); }
+.part__fix { flex-basis: 100%; overflow-wrap: anywhere; color: var(--dim); font-size: 12px; line-height: 17px; user-select: text; }
+
+/* ---------- the vault: names and places, never what is behind them ---------- */
+
+/* A login is a row that folds out: its name, and in a few words where it may
+   be typed. The rows reach a little past the text, like the chats do. */
+.logins { display: grid; gap: 2px; margin: 0 -8px; }
+.login { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 32px; padding: 0 8px; border-radius: 8px; color: var(--soft); text-align: left; transition: background-color var(--ease), color var(--ease); }
+button.login:hover, button.login:focus-visible, .login[aria-expanded="true"] { background: var(--panel); color: var(--text); }
+button.login:focus-visible { outline-offset: -2px; }
+.login .icon { color: var(--dim); transition: transform var(--ease); }
+.login[aria-expanded="true"] .icon { transform: rotate(90deg); }
+.login__name { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.login__where { flex: 0 1 auto; max-width: 64%; overflow: hidden; color: var(--dim); font-size: 12px; white-space: nowrap; text-overflow: ellipsis; }
+/* a login that asks for the user's eye: one that does not open */
+.login__where--bad { color: var(--stop); }
+.logins__none { color: var(--dim); }
+
+/* what can be changed about one login, under its row: set apart by a rule, like the steps of a chat */
+.login__more { margin: 6px 8px 12px 14px; padding-left: 12px; border-left: 1px solid var(--line); }
+.login__more .form { margin-top: 8px; }
+
+/* ---------- 1Password (0.4.6): four steps to connect, then the rules ---------- */
+
+/* the steps of connecting: a number in a ring, done ones get a check, later ones wait dimmed */
+.connect { display: grid; gap: 10px; margin-top: 4px; }
+.connect__head { display: flex; align-items: center; gap: 10px; min-height: 24px; }
+.connect__n { display: inline-grid; flex: none; place-items: center; width: 22px; height: 22px; border: 1px solid var(--line); border-radius: 50%; color: var(--soft); font-size: 12px; font-variant-numeric: tabular-nums; }
+.connect__name { color: var(--text); }
+.connect__body { margin: 4px 0 4px 11px; padding-left: 21px; border-left: 1px solid var(--line); }
+.connect__body > .hint:first-child { margin-top: 0; }
+.connect__step--now .connect__n { border-color: var(--accent); background: var(--accent); color: var(--on-accent); }
+.connect__step--done .connect__n { border-color: color-mix(in srgb, var(--accent) 60%, var(--line)); color: var(--accent); }
+.connect__step--done .connect__name { color: var(--soft); }
+.connect__step--later .connect__n, .connect__step--later .connect__name { color: var(--dim); }
+.connect__rules { margin-top: 12px; }
+.connect__rules > .hint:first-child { margin-top: 0; }
+
+/* the accounts 1Password has on this PC: pick one */
+.choices { display: grid; gap: 2px; margin: 10px -8px 0; }
+.choice { display: flex; align-items: center; gap: 10px; min-height: 32px; padding: 0 8px; border-radius: 8px; color: var(--soft); cursor: pointer; transition: background-color var(--ease), color var(--ease); }
+.choice:hover, .choice:has(input:checked) { background: var(--panel); color: var(--text); }
+.choice input { flex: none; margin: 0; accent-color: var(--accent); }
+.choice__name { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.choice__where { flex: 0 1 auto; max-width: 50%; overflow: hidden; color: var(--dim); font-size: 12px; white-space: nowrap; text-overflow: ellipsis; }
+.onepass-logins { margin-top: 10px; }
+
+/* the words that say what a group is, right under its name */
+.group__name + .hint { margin-top: 0; }
+.hint + .form, .actions + .form { margin-top: 12px; }
+
+.form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 8px; }
+.form__end, .entry--wide { grid-column: 1 / -1; }
+/* one line to type on, and the button that sends it beside it */
+.form--line { grid-template-columns: minmax(0, 1fr) auto; align-items: end; }
+.form--line .btn { height: 32px; }
+/* `.field` is taken: that is the moving background */
+.entry { display: grid; gap: 4px; }
+.entry__name { color: var(--dim); font-size: 12px; line-height: 16px; }
+
+.input {
+  width: 100%;
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+  outline: 0;
+  caret-color: var(--accent-hi);
+  user-select: text;
+  transition: border-color var(--ease);
+}
+
+/* more than one line: the user's own rules */
+.input--area { display: block; height: auto; min-height: 110px; max-height: 300px; padding: 8px 10px; overflow-y: auto; resize: vertical; line-height: 19px; }
+.input--area + .actions { margin-top: 8px; }
+
+.input::placeholder { color: var(--dim); }
+.input:hover { border-color: var(--line-hi); }
+.input:focus { border-color: var(--accent); }
+.input:disabled { opacity: 0.55; }
+.input:disabled:hover { border-color: var(--line); }
+
+/* the hotkey, shown as the keys themselves */
+.keys { display: inline-flex; align-items: center; gap: 6px; height: 36px; padding: 0 8px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); transition: border-color var(--ease), background-color var(--ease); }
+.keys:hover { border-color: var(--line-hi); }
+.keys:disabled { cursor: default; }
+.keys:disabled:hover { border-color: var(--line); }
+.keys--listening, .keys--listening:hover { padding: 0 12px; border-color: var(--accent); color: var(--accent-hi); }
+.keys__plus { color: var(--dim); }
+/* the two keys of ClaudeDo's own, each with its name above it */
+.keys__name { display: block; margin-bottom: 6px; color: var(--soft); font-size: 12px; }
+.hint + .keys__name { margin-top: 14px; }
+.keys__none { padding: 0 4px; color: var(--dim); }
+
+/* one of a few */
+.seg { display: flex; gap: 2px; padding: 2px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); }
+.seg button { flex: 1; min-width: 0; height: 28px; border-radius: 7px; color: var(--soft); transition: background-color var(--ease), color var(--ease); }
+.seg button:hover { color: var(--text); }
+.seg button[aria-pressed="true"] { background: var(--panel-hi); box-shadow: inset 0 0 0 1px var(--line-hi); color: var(--text); font-weight: 500; }
+.seg button:disabled { cursor: default; }
+.seg button:disabled:hover { color: var(--soft); }
+.seg button[aria-pressed="true"]:disabled:hover { color: var(--text); }
+
+/* on or off */
+.switch { display: flex; align-items: center; justify-content: space-between; gap: 16px; width: 100%; padding: 6px 0; text-align: left; }
+.switch__track { position: relative; flex: none; width: 32px; height: 18px; border-radius: 9px; background: var(--line); transition: background-color var(--ease); }
+.switch__track::after { content: ""; position: absolute; top: 2px; left: 2px; width: 14px; height: 14px; border-radius: 50%; background: var(--soft); transition: transform var(--ease), background-color var(--ease); }
+.switch[aria-checked="true"] .switch__track { background: linear-gradient(180deg, var(--accent-up), var(--accent) 60%, var(--tone-4)); }
+.switch[aria-checked="true"] .switch__track::after { background: var(--on-accent); transform: translateX(14px); }
+.switch:disabled { color: var(--soft); cursor: default; }
+/* a switch under the words about the control above it stands a little apart from them */
+.hint + .switch { margin-top: 8px; }
+
+/* ---------- status line ---------- */
+
+.status {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  overflow: hidden;
+  padding: 0 var(--gap) 3px;
+  color: var(--dim);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+.status__hint { overflow: hidden; text-overflow: ellipsis; }
+.shell[data-run="running"] .status__run { color: var(--accent-hi); }
+.shell[data-run="locked"] .status__run { color: var(--stop); }
+
+.chats, .log, .settings, .composer textarea, .md__pre, .md__scroll { scrollbar-width: thin; scrollbar-color: var(--line-hi) transparent; }
+
+/* what is selected, in the accent */
+::selection { background: rgb(var(--accent-rgb) / 0.38); color: var(--text); }
+
+/* ---------- the colours of the window (0.4.11): one block per theme ---------- */
+
+.swatches { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 8px; }
+.swatch { display: grid; justify-items: center; gap: 6px; min-width: 0; color: var(--dim); font-size: 11px; line-height: 14px; transition: color var(--ease); }
+/* the theme in a sweep of its tones: pale where the light falls, deep in the far corner */
+.swatch__ink {
+  justify-self: stretch;
+  height: 36px;
+  border-radius: 10px;
+  background:
+    radial-gradient(120% 90% at 22% 12%, var(--swatch-8) 0%, transparent 55%),
+    linear-gradient(150deg, var(--swatch-7) 0%, var(--swatch-5) 40%, var(--swatch-3) 78%, var(--swatch-1) 100%);
+  box-shadow: inset 0 0 0 1px rgb(255 255 255 / 0.1);
+  transition: box-shadow var(--ease), transform var(--ease);
+}
+.swatch__name { max-width: 100%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.swatch:hover { color: var(--soft); }
+.swatch:hover .swatch__ink { transform: translateY(-1px); }
+.swatch[aria-checked="true"] { color: var(--text); font-weight: 500; }
+.swatch[aria-checked="true"] .swatch__ink { box-shadow: inset 0 0 0 1px rgb(255 255 255 / 0.1), 0 0 0 2px var(--ink), 0 0 0 3.5px var(--text); }
+.swatch:focus-visible { outline: 0; }
+.swatch:focus-visible .swatch__ink { outline: 2px solid var(--accent-hi); outline-offset: 4px; }
+.swatch:disabled { opacity: 0.55; cursor: default; }
+.swatch:disabled:hover .swatch__ink { transform: none; }

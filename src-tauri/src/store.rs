@@ -1,0 +1,1124 @@
+//! Everything ClaudeDo keeps: the chats, the settings and whether the stop is
+//! still on. Plain JSON files in the app's own folder, one file per chat.
+//!
+//! What is never kept here: passwords (they have a vault of their own, see
+//! vault.rs) and pictures of the screen. A chat holds what was said and, per
+//! step Claude took, one line of text.
+
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+const STUCK: &str = "ClaudeDo's own files are in use. Try again.";
+/// The settings file, and the copy that is kept of it when ClaudeDo could not
+/// read all of it: the file as it was found, before anything is written.
+const SETTINGS: &str = "settings.json";
+const AS_FOUND: &str = "settings-as-found.json";
+const UNREAD: &str = "The settings file could not be read when ClaudeDo started, so ClaudeDo leaves it as it is. Quit ClaudeDo from its tray icon and start it again.";
+const BACKGROUNDS: [&str; 7] = ["sky", "aurora", "tide", "haze", "silk", "marble", "ember"];
+/// The colours the window can wear (since 0.4.11), as ui/js/themes.js has them.
+pub const THEMES: [&str; 6] = ["violet", "blue", "aqua", "green", "gold", "rose"];
+
+/// What Windows itself paints of a theme: the window behind the page (ink)
+/// and the thin edge it draws around the window (line), as red, green, blue.
+/// The same colours as ink and line in ui/js/themes.js; an unknown name is violet.
+pub fn surface(theme: &str) -> ([u8; 3], [u8; 3]) {
+    match theme {
+        "blue" => ([0x06, 0x0b, 0x15], [0x11, 0x29, 0x4d]),
+        "aqua" => ([0x02, 0x0e, 0x10], [0x01, 0x30, 0x37]),
+        "green" => ([0x04, 0x0e, 0x08], [0x04, 0x33, 0x1f]),
+        "gold" => ([0x10, 0x0a, 0x04], [0x39, 0x26, 0x02]),
+        "rose" => ([0x12, 0x07, 0x0c], [0x41, 0x1b, 0x2d]),
+        _ => ([0x0c, 0x09, 0x14], [0x2d, 0x21, 0x49]),
+    }
+}
+
+/// How much Claude thinks before each step, as the settings can ask for it.
+/// Nothing at all is the model's own measure, and what ClaudeDo ships with.
+const EFFORTS: [&str; 3] = ["low", "medium", "high"];
+/// The most the user's own rules for Claude may hold, in characters.
+pub const MOST_RULES: usize = 4000;
+
+pub fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+/// One line of a chat.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Item {
+    /// "user", "claude", "step" (something Claude did) or "note" (a remark of ClaudeDo itself).
+    pub kind: String,
+    pub text: String,
+    pub at: u64,
+    /// For a step: its number within the run, the tool that was used, and how
+    /// it ended. No `ok` at all: the step was let through and its end is not
+    /// known (yet). False: ClaudeDo refused it, or it failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub n: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+    /// For a step that ran: how long ClaudeDo held it at the gate before it
+    /// let it through, and how long the call itself then took, both in
+    /// milliseconds. Numbers for whoever wants to know where the time of a
+    /// task went; the window does not show them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub took: Option<u32>,
+}
+
+impl Item {
+    fn plain(kind: &str, text: &str) -> Self {
+        Self { kind: kind.into(), text: text.into(), at: now_ms(), n: None, tool: None, ok: None, held: None, took: None }
+    }
+
+    pub fn user(text: &str) -> Self {
+        Self::plain("user", text)
+    }
+
+    pub fn claude(text: &str) -> Self {
+        Self::plain("claude", text)
+    }
+
+    pub fn note(text: &str) -> Self {
+        Self::plain("note", text)
+    }
+
+    /// Something Claude did, or tried to do, on the PC.
+    pub fn step(n: u32, tool: &str, text: &str, ok: Option<bool>) -> Self {
+        Self { n: Some(n), tool: Some(tool.into()), ok, ..Self::plain("step", text) }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Chat {
+    pub id: String,
+    pub title: String,
+    pub created_at: u64,
+    pub updated_at: u64,
+    #[serde(default)]
+    pub items: Vec<Item>,
+}
+
+/// A chat as the list shows it: without its lines. Read straight from the
+/// file, so the lines of every chat are passed over and not kept.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatHead {
+    pub id: String,
+    pub title: String,
+    pub created_at: u64,
+    pub updated_at: u64,
+}
+
+/// What Claude may do on top of seeing the screen and using the mouse, the
+/// keyboard, windows and the clipboard (putting text on it and pasting; since
+/// 0.4.7 Claude does not read it, policy.rs). The three that reach into this PC
+/// start switched off. Searching the web starts switched on: the user asked
+/// for it (0.4.2), and it touches nothing on this PC.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Tools {
+    pub powershell: bool,
+    pub files: bool,
+    pub system: bool,
+    /// Look something up on the web, the way Claude does in the Claude app
+    /// (policy.rs, `WEB`). A settings file from before 0.4.2 does not name
+    /// it, and then it is on.
+    pub web: bool,
+}
+
+impl Tools {
+    /// Every switch off: what switches that cannot be read count as.
+    pub const NONE: Tools = Tools { powershell: false, files: false, system: false, web: false };
+}
+
+impl Default for Tools {
+    fn default() -> Self {
+        Self { web: true, ..Self::NONE }
+    }
+}
+
+/// Where the window stood when it was last hidden, in the pixels of the screen.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Bounds {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// How far ClaudeDo's own defaults have come. Settings that say less were
+/// written by an older ClaudeDo and are brought up to date once (`renewed`).
+const REVISION: u32 = 1;
+/// The shortcut ClaudeDo came with up to and including 0.3.4.
+const FIRST_HOTKEY: &str = "Ctrl+Delete";
+
+/// What a settings file that does not say how far it was brought counts as.
+fn not_renewed() -> u32 {
+    0
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub hotkey: String,
+    /// The key that starts and ends talking instead of typing (0.4.9), as
+    /// the hotkey is written. Empty: no such key, the button only.
+    pub mic_key: String,
+    pub model: String,
+    /// How much Claude thinks before each step: "low", "medium" or "high".
+    /// Empty: the model's own measure. Lower is faster and misses more.
+    pub effort: String,
+    /// Start Claude's side when the user starts to type a message, so it is
+    /// up by the time the task is sent (engine.rs, `warm`).
+    pub ahead: bool,
+    pub background: String,
+    /// The colour of the whole window, its title, its background and the
+    /// line around the screen while Claude works (since 0.4.11).
+    pub theme: String,
+    pub tools: Tools,
+    /// End a wait as soon as the screen has changed and stands still again.
+    /// For that ClaudeDo itself looks at the screen while a wait is on
+    /// (watch.rs). Off: ClaudeDo never looks at the screen itself, and a wait
+    /// takes as long as Claude asked for.
+    pub watch: bool,
+    /// The user's own standing rules for Claude, in their own words. They go
+    /// along with every task, after ClaudeDo's own rules (engine.rs, `system`).
+    pub rules: String,
+    /// The language the user talks in when they talk instead of type
+    /// (voice.rs): a code such as "nl", or "auto" to let the recogniser tell
+    /// by ear. Empty: the language Windows is shown in, which the window
+    /// works out.
+    pub voice: String,
+    /// Send the message as soon as what was said is written down, when the
+    /// talking was ended with the microphone button or key (since 0.4.10).
+    /// Off: the text waits in the box for the user to send it.
+    pub auto_send: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window: Option<Bounds>,
+    /// How far these settings were brought up to date with ClaudeDo's own
+    /// defaults. The program's own business: the settings page cannot set it.
+    #[serde(default = "not_renewed")]
+    pub revision: u32,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            hotkey: "Home".into(),
+            mic_key: "End".into(),
+            model: "claude-opus-5-5".into(),
+            effort: String::new(),
+            ahead: true,
+            background: "sky".into(),
+            theme: "violet".into(),
+            tools: Tools::default(),
+            watch: true,
+            rules: String::new(),
+            voice: String::new(),
+            auto_send: false,
+            window: None,
+            revision: REVISION,
+        }
+    }
+}
+
+/// Is this a language to talk in as the settings keep it: none, "auto", or
+/// a code of two or three small letters?
+fn a_spoken_language(voice: &str) -> bool {
+    voice.is_empty() || voice == "auto" || ((2..=3).contains(&voice.len()) && voice.bytes().all(|b| b.is_ascii_lowercase()))
+}
+
+/// The user's own rules as they are kept: line ends of one kind, nothing in
+/// them but text, line breaks and tabs, nothing around them, and no more than
+/// `MOST_RULES` characters. True: they were longer and the end was cut off.
+fn tidy(rules: &str) -> (String, bool) {
+    let text: String = rules.replace("\r\n", "\n").replace('\r', "\n").chars().filter(|c| *c == '\n' || *c == '\t' || !c.is_control()).collect();
+    let text = text.trim();
+    if text.chars().count() > MOST_RULES {
+        (text.chars().take(MOST_RULES).collect::<String>().trim_end().to_string(), true)
+    } else {
+        (text.to_string(), false)
+    }
+}
+
+/// Take one value out of a settings file. A value that is there and cannot
+/// be read leaves what ClaudeDo ships with in its place and is named in `lost`.
+fn take<T: DeserializeOwned>(map: &serde_json::Map<String, serde_json::Value>, name: &'static str, into: &mut T, lost: &mut Vec<&'static str>) {
+    if let Some(value) = map.get(name) {
+        match serde_json::from_value::<T>(value.clone()) {
+            Ok(read) => *into = read,
+            Err(_) => lost.push(name),
+        }
+    }
+}
+
+impl Settings {
+    /// The settings as a file holds them, read value by value. A value that
+    /// cannot be read, or that ClaudeDo cannot use, falls back to what
+    /// ClaudeDo ships with; every other value stays as it was saved. So a
+    /// newer ClaudeDo can add a setting or lose one without costing the
+    /// others. Gives back the names of the values that fell back. An error:
+    /// the text is no settings file at all.
+    pub fn read(text: &str) -> Result<(Self, Vec<&'static str>), String> {
+        // an editor may have put a mark in front of the text
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        let value: serde_json::Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+        let map = value.as_object().ok_or_else(|| "it does not hold a list of settings".to_string())?;
+        let fresh = Settings::default();
+        let mut lost = Vec::new();
+        let mut read = fresh.clone();
+        take(map, "hotkey", &mut read.hotkey, &mut lost);
+        take(map, "mic_key", &mut read.mic_key, &mut lost);
+        take(map, "model", &mut read.model, &mut lost);
+        take(map, "effort", &mut read.effort, &mut lost);
+        take(map, "ahead", &mut read.ahead, &mut lost);
+        take(map, "background", &mut read.background, &mut lost);
+        take(map, "theme", &mut read.theme, &mut lost);
+        // switches that cannot be read are off, every one of them: that is
+        // the careful side
+        take(map, "tools", &mut read.tools, &mut lost);
+        if lost.contains(&"tools") {
+            read.tools = Tools::NONE;
+        }
+        take(map, "watch", &mut read.watch, &mut lost);
+        take(map, "rules", &mut read.rules, &mut lost);
+        take(map, "voice", &mut read.voice, &mut lost);
+        take(map, "auto_send", &mut read.auto_send, &mut lost);
+        take(map, "window", &mut read.window, &mut lost);
+        // A file that does not say how far it was brought is an older
+        // ClaudeDo's (`renewed`). One that says it in a way that cannot be
+        // read is left alone: nothing in it is brought up to date by a guess.
+        if map.contains_key("revision") {
+            take(map, "revision", &mut read.revision, &mut lost);
+        } else {
+            read.revision = not_renewed();
+        }
+        for name in read.clean() {
+            if !lost.contains(&name) {
+                lost.push(name);
+            }
+        }
+        // a shortcut Windows cannot be asked for is none
+        if !lost.contains(&"hotkey") && crate::hotkeys::parse(&read.hotkey).is_none() {
+            read.hotkey = fresh.hotkey;
+            lost.push("hotkey");
+        }
+        // a microphone key Windows cannot be asked for is the one ClaudeDo
+        // ships with; one with the hotkey's keys, which the user had before
+        // there was a microphone key, is none
+        if !read.mic_key.is_empty() && crate::hotkeys::parse(&read.mic_key).is_none() {
+            read.mic_key = fresh.mic_key;
+            lost.push("mic_key");
+        }
+        if crate::hotkeys::same_keys(&read.mic_key, &read.hotkey) {
+            read.mic_key = String::new();
+            lost.push("mic_key");
+        }
+        Ok((read, lost))
+    }
+
+    /// The settings in one line, for the log: how they stood at one start can
+    /// be laid next to how they stood at the start before. Of the user's own
+    /// rules only how long they are: what they say never goes to the log.
+    pub fn in_a_line(&self) -> String {
+        let thinking = if self.effort.is_empty() { "as the model does" } else { self.effort.as_str() };
+        format!(
+            "shortcut {}, microphone key {}, model {}, thinking {thinking}, claude's side started ahead {}, background {}, colour {}, tools powershell={} files={} system={} web={}, talking in {}, sent after talking {}, waits end when the screen is ready {}, own rules {}",
+            self.hotkey,
+            if self.mic_key.is_empty() { "none" } else { self.mic_key.as_str() },
+            self.model,
+            if self.ahead { "on" } else { "off" },
+            self.background,
+            self.theme,
+            self.tools.powershell,
+            self.tools.files,
+            self.tools.system,
+            self.tools.web,
+            self.voice_in_a_word(),
+            if self.auto_send { "on" } else { "off" },
+            if self.watch { "on" } else { "off" },
+            self.rules_in_a_word()
+        )
+    }
+
+    /// The language the user talks in, for the log.
+    pub fn voice_in_a_word(&self) -> &str {
+        match self.voice.as_str() {
+            "" => "the language of Windows",
+            "auto" => "any language",
+            code => code,
+        }
+    }
+
+    /// How much the user's own rules hold, for the log: never what they say.
+    pub fn rules_in_a_word(&self) -> String {
+        match self.rules.chars().count() {
+            0 => "none".to_string(),
+            1 => "1 character".to_string(),
+            many => format!("{many} characters"),
+        }
+    }
+
+    /// Bring settings an older ClaudeDo wrote up to date. This happens once:
+    /// what the user picks afterwards is theirs. True: something changed and
+    /// has to be written down.
+    pub fn renewed(&mut self) -> bool {
+        if self.revision >= REVISION {
+            return false;
+        }
+        // 0.3.5: the window opens with the Home key. Who never picked a
+        // shortcut of their own goes along; who did keeps theirs.
+        if self.hotkey.eq_ignore_ascii_case(FIRST_HOTKEY) {
+            self.hotkey = Settings::default().hotkey;
+        }
+        self.revision = REVISION;
+        true
+    }
+
+    /// Anything unknown falls back to what ClaudeDo ships with. Gives back
+    /// the names of the values that did.
+    fn clean(&mut self) -> Vec<&'static str> {
+        let fresh = Settings::default();
+        let mut reset = Vec::new();
+        if !BACKGROUNDS.contains(&self.background.as_str()) {
+            self.background = fresh.background;
+            reset.push("background");
+        }
+        if !THEMES.contains(&self.theme.as_str()) {
+            self.theme = fresh.theme;
+            reset.push("theme");
+        }
+        let model_ok = !self.model.is_empty()
+            && self.model.len() <= 64
+            && self.model.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.');
+        if !model_ok {
+            self.model = fresh.model;
+            reset.push("model");
+        }
+        // no word at all is a choice too: the model's own measure
+        if !self.effort.is_empty() && !EFFORTS.contains(&self.effort.as_str()) {
+            self.effort = fresh.effort;
+            reset.push("effort");
+        }
+        self.hotkey = self.hotkey.trim().to_string();
+        self.mic_key = self.mic_key.trim().to_string();
+        // rules that were too long lose their end, and that is named
+        let (rules, cut) = tidy(&self.rules);
+        self.rules = rules;
+        if cut {
+            reset.push("rules");
+        }
+        if !a_spoken_language(&self.voice) {
+            self.voice = fresh.voice;
+            reset.push("voice");
+        }
+        reset
+    }
+
+    /// Anything unknown falls back to what ClaudeDo ships with.
+    pub fn cleaned(mut self) -> Self {
+        self.clean();
+        self
+    }
+}
+
+/// What has to survive a restart besides the chats and the settings.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Kept {
+    /// The emergency stop was used and nobody has unlocked since.
+    locked: bool,
+    /// Whether Windows started ClaudeDo at sign-in the last time ClaudeDo
+    /// looked. Nothing: it has not looked yet.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    autostart: Option<bool>,
+}
+
+/// A chat is named after the first line of its first message.
+pub fn title_of(text: &str) -> String {
+    let line = text.trim().lines().next().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.chars().count() > 60 {
+        format!("{}...", line.chars().take(57).collect::<String>())
+    } else {
+        line
+    }
+}
+
+/// The name of a chat is the moment it was made, in digits. Nothing else is
+/// ever turned into a file name.
+fn valid_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 20 && id.bytes().all(|b| b.is_ascii_digit())
+}
+
+pub(crate) fn read_json<T: DeserializeOwned>(path: &Path) -> Option<T> {
+    serde_json::from_str(&fs::read_to_string(path).ok()?).ok()
+}
+
+/// Written next to the file first and then moved over it, so a crash halfway
+/// leaves the old file whole.
+pub(crate) fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
+    let beside = path.with_extension("tmp");
+    fs::write(&beside, text).map_err(|e| format!("Could not write {}: {e}", path.display()))?;
+    fs::rename(&beside, path).map_err(|e| format!("Could not write {}: {e}", path.display()))
+}
+
+/// What is in a file. Nothing: there is no such file. A file that is there
+/// and is held by another program for a moment (a scanner does that with a
+/// file that was just written) is tried a few times before it counts as not
+/// to be opened.
+fn read_whole(path: &Path) -> Result<Option<Vec<u8>>, std::io::Error> {
+    let mut tries = 0;
+    loop {
+        match fs::read(path) {
+            Ok(bytes) => return Ok(Some(bytes)),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) if tries >= 3 => return Err(e),
+            Err(_) => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(60));
+            }
+        }
+    }
+}
+
+pub struct Store {
+    dir: PathBuf,
+    /// One writer at a time: a chat is read, changed and written back as a whole.
+    writing: Mutex<()>,
+    /// The settings file was there at the start and could be neither read
+    /// nor kept: for as long as ClaudeDo runs nothing is written over it.
+    hands_off: AtomicBool,
+}
+
+impl Store {
+    pub fn open(dir: PathBuf) -> Self {
+        let _ = fs::create_dir_all(dir.join("chats"));
+        Self { dir, writing: Mutex::new(()), hands_off: AtomicBool::new(false) }
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    fn chat_file(&self, id: &str) -> Result<PathBuf, String> {
+        if !valid_id(id) {
+            return Err("That is not a chat of ClaudeDo.".into());
+        }
+        Ok(self.dir.join("chats").join(format!("{id}.json")))
+    }
+
+    /// Every chat, the one that changed last first.
+    pub fn list(&self) -> Vec<ChatHead> {
+        let mut heads: Vec<ChatHead> = fs::read_dir(self.dir.join("chats"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+            .filter_map(|path| read_json::<ChatHead>(&path))
+            .collect();
+        heads.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        heads
+    }
+
+    pub fn load(&self, id: &str) -> Result<Chat, String> {
+        read_json(&self.chat_file(id)?).ok_or_else(|| "This chat no longer exists.".to_string())
+    }
+
+    /// A new, empty chat named after its first message.
+    pub fn create(&self, first: &str) -> Result<Chat, String> {
+        let _one = self.writing.lock().map_err(|_| STUCK.to_string())?;
+        let now = now_ms();
+        let mut stamp = now;
+        while self.chat_file(&stamp.to_string())?.exists() {
+            stamp += 1;
+        }
+        let chat = Chat { id: stamp.to_string(), title: title_of(first), created_at: now, updated_at: now, items: Vec::new() };
+        write_json(&self.chat_file(&chat.id)?, &chat)?;
+        Ok(chat)
+    }
+
+    /// Add a line to a chat. Gives back where it landed, for the window.
+    pub fn append(&self, id: &str, item: Item) -> Result<(usize, Item), String> {
+        let _one = self.writing.lock().map_err(|_| STUCK.to_string())?;
+        let mut chat = self.load(id)?;
+        chat.updated_at = item.at;
+        chat.items.push(item.clone());
+        write_json(&self.chat_file(id)?, &chat)?;
+        Ok((chat.items.len() - 1, item))
+    }
+
+    /// Write down how a step ended, and how long it was held and took.
+    pub fn settle(&self, id: &str, index: usize, ok: bool, held: Duration, took: Duration) -> Result<(), String> {
+        let _one = self.writing.lock().map_err(|_| STUCK.to_string())?;
+        let mut chat = self.load(id)?;
+        match chat.items.get_mut(index) {
+            Some(item) if item.kind == "step" => {
+                item.ok = Some(ok);
+                item.held = Some(held.as_millis().min(u128::from(u32::MAX)) as u32);
+                item.took = Some(took.as_millis().min(u128::from(u32::MAX)) as u32);
+            }
+            _ => return Err("That step is not in this chat.".into()),
+        }
+        write_json(&self.chat_file(id)?, &chat)
+    }
+
+    pub fn delete(&self, id: &str) -> Result<(), String> {
+        let _one = self.writing.lock().map_err(|_| STUCK.to_string())?;
+        fs::remove_file(self.chat_file(id)?).map_err(|e| format!("The chat could not be deleted: {e}"))
+    }
+
+    /// The settings as they were saved, read at the start. What the user
+    /// picked is never lost unseen: a newer ClaudeDo reads the file value by
+    /// value (`Settings::read`), and a file it cannot read in whole or in
+    /// part is first copied next to itself, as it was found. Where even that
+    /// cannot be done, nothing is written over the file in this run. The log
+    /// gets how the file was found and the settings that are in use.
+    pub fn settings(&self) -> Settings {
+        let path = self.dir.join(SETTINGS);
+        let (settings, found) = match read_whole(&path) {
+            Ok(None) => (Settings::default(), "none saved yet, ClaudeDo's own are in use".to_string()),
+            Err(e) => {
+                self.hands_off.store(true, Ordering::Relaxed);
+                crate::log::line(&format!("settings: the file could not be opened ({e}). ClaudeDo leaves it as it is and writes nothing over it"));
+                (Settings::default(), "ClaudeDo's own are in use".to_string())
+            }
+            Ok(Some(bytes)) => {
+                let read = String::from_utf8(bytes).map_err(|_| "it is not text".to_string()).and_then(|text| Settings::read(&text));
+                match read {
+                    Ok((settings, lost)) if lost.is_empty() => (settings, "read as saved".to_string()),
+                    Ok((settings, lost)) => {
+                        let kept = self.keep_as_found(&path);
+                        crate::log::line(&format!("settings: could not use what the file says for {}; ClaudeDo's own {} in use there. {kept}", lost.join(", "), if lost.len() == 1 { "is" } else { "are" }));
+                        (settings, "the rest read as saved".to_string())
+                    }
+                    Err(why) => {
+                        let kept = self.keep_as_found(&path);
+                        crate::log::line(&format!("settings: the file is not a settings file ({why}). {kept}"));
+                        (Settings::default(), "ClaudeDo's own are in use".to_string())
+                    }
+                }
+            }
+        };
+        crate::log::line(&format!("settings: {found}: {}", settings.in_a_line()));
+        settings
+    }
+
+    /// Copy the settings file next to itself before anything is written over
+    /// it. Gives back what the log says about it.
+    fn keep_as_found(&self, path: &Path) -> String {
+        match fs::copy(path, self.dir.join(AS_FOUND)) {
+            Ok(_) => format!("The file as it was is kept as {AS_FOUND}"),
+            Err(e) => {
+                self.hands_off.store(true, Ordering::Relaxed);
+                format!("The file could not be kept aside ({e}), so ClaudeDo leaves it as it is and writes nothing over it")
+            }
+        }
+    }
+
+    pub fn save_settings(&self, settings: &Settings) -> Result<(), String> {
+        if self.hands_off.load(Ordering::Relaxed) {
+            return Err(UNREAD.into());
+        }
+        let _one = self.writing.lock().map_err(|_| STUCK.to_string())?;
+        write_json(&self.dir.join(SETTINGS), settings)
+    }
+
+    /// Is the emergency stop still on? A note that cannot be read counts as
+    /// "yes": when in doubt Claude stays stopped.
+    pub fn locked(&self) -> bool {
+        let path = self.dir.join("state.json");
+        if !path.exists() {
+            return false;
+        }
+        read_json::<Kept>(&path).map(|kept| kept.locked).unwrap_or(true)
+    }
+
+    pub fn set_locked(&self, locked: bool) {
+        if let Ok(_one) = self.writing.lock() {
+            let path = self.dir.join("state.json");
+            // what else is kept in that note stays
+            let mut kept = read_json::<Kept>(&path).unwrap_or_default();
+            kept.locked = locked;
+            if let Err(e) = write_json(&path, &kept) {
+                crate::log::line(&format!("store: the stop could not be written down: {e}"));
+            }
+        }
+    }
+
+    /// Whether Windows started ClaudeDo at sign-in the last time ClaudeDo
+    /// looked. Nothing: it has not looked before.
+    pub fn autostart_seen(&self) -> Option<bool> {
+        read_json::<Kept>(&self.dir.join("state.json")).and_then(|kept| kept.autostart)
+    }
+
+    /// Write down how "Start with Windows" stands now. A note that is there
+    /// and cannot be read means "stopped" (`locked`), and this is never the
+    /// one to write over that: such a note is left as it is.
+    pub fn set_autostart_seen(&self, on: bool) {
+        if let Ok(_one) = self.writing.lock() {
+            let path = self.dir.join("state.json");
+            let read = read_json::<Kept>(&path);
+            if read.is_none() && path.exists() {
+                return;
+            }
+            let mut kept = read.unwrap_or_default();
+            if kept.autostart == Some(on) {
+                return;
+            }
+            kept.autostart = Some(on);
+            if let Err(e) = write_json(&path, &kept) {
+                crate::log::line(&format!("store: how start with Windows stands could not be written down: {e}"));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_chat_is_named_after_its_first_line() {
+        assert_eq!(title_of("  open   notepad \n and write"), "open notepad");
+        assert_eq!(title_of(""), "");
+        let long = "a".repeat(80);
+        let title = title_of(&long);
+        assert_eq!(title.chars().count(), 60);
+        assert!(title.ends_with("..."));
+    }
+
+    #[test]
+    fn only_digits_become_a_file_name() {
+        assert!(valid_id("1765200000000"));
+        assert!(!valid_id(""));
+        assert!(!valid_id("../settings"));
+        assert!(!valid_id("12a"));
+        assert!(!valid_id("123456789012345678901"));
+    }
+
+    #[test]
+    fn unknown_settings_fall_back() {
+        let odd = Settings { background: "lava".into(), model: "../x".into(), hotkey: " Ctrl+K ".into(), ..Settings::default() }.cleaned();
+        assert_eq!(odd.background, "sky");
+        assert_eq!(odd.model, "claude-opus-5-5");
+        assert_eq!(odd.hotkey, "Ctrl+K");
+        let fine = Settings { background: "tide".into(), model: "claude-sonnet-5-5".into(), ..Settings::default() }.cleaned();
+        assert_eq!(fine.background, "tide");
+        assert_eq!(fine.model, "claude-sonnet-5-5");
+    }
+
+    #[test]
+    fn the_window_wears_one_of_six_colours_violet_first() {
+        // settings an older ClaudeDo wrote say nothing about it: violet, as before
+        let (old, lost) = Settings::read(r#"{ "hotkey": "Home", "revision": 1 }"#).unwrap();
+        assert_eq!((old.theme.as_str(), lost), ("violet", vec![]));
+        for name in THEMES {
+            assert_eq!(Settings { theme: name.into(), ..Settings::default() }.cleaned().theme, name);
+        }
+        // anything else is violet again, and said to be
+        let (odd, lost) = Settings::read(r#"{ "theme": "red</style>", "revision": 1 }"#).unwrap();
+        assert_eq!((odd.theme.as_str(), lost), ("violet", vec!["theme"]));
+        assert_eq!(Settings { theme: "Gold".into(), ..Settings::default() }.cleaned().theme, "violet");
+        // what goes into a page as a name is only ever small letters
+        assert!(THEMES.iter().all(|name| name.bytes().all(|b| b.is_ascii_lowercase())));
+    }
+
+    #[test]
+    fn windows_paints_the_same_colours_as_the_page() {
+        // every theme of the page, with the ink and the line Windows is given for it
+        let page = include_str!("../../ui/js/themes.js");
+        let hex = |[r, g, b]: [u8; 3]| format!("#{r:02x}{g:02x}{b:02x}");
+        for name in THEMES {
+            let at = page.find(&format!("  {name}: {{")).unwrap_or_else(|| panic!("{name} is not in themes.js"));
+            let block = &page[at..];
+            let block = &block[..block.find("\n  },").unwrap()];
+            let (ink, line) = surface(name);
+            assert!(block.contains(&format!("ink: '{}'", hex(ink))), "{name}: ink");
+            assert!(block.contains(&format!("line: '{}'", hex(line))), "{name}: line");
+        }
+        assert_eq!(surface("lava"), surface("violet"));
+    }
+
+    #[test]
+    fn claude_thinks_as_much_as_the_model_does_unless_the_user_says_otherwise() {
+        // what ClaudeDo ships with: the model's own measure, and Claude's side started ahead
+        let fresh = Settings::default();
+        assert_eq!(fresh.effort, "");
+        assert!(fresh.ahead);
+        for known in ["low", "medium", "high"] {
+            assert_eq!(Settings { effort: known.into(), ..Settings::default() }.cleaned().effort, known);
+        }
+        // anything else is the model's own measure again, never a guess
+        for odd in ["max", "xhigh", "LOW", "fast", " low"] {
+            assert_eq!(Settings { effort: odd.into(), ..Settings::default() }.cleaned().effort, "", "{odd}");
+        }
+        // settings an older ClaudeDo wrote say nothing about either
+        let old: Settings = serde_json::from_str(r#"{ "hotkey": "Home", "model": "claude-sonnet-5-5", "revision": 1 }"#).unwrap();
+        assert_eq!((old.effort.as_str(), old.ahead), ("", true));
+        // and the switch stays off for whoever put it off
+        let off = serde_json::from_str::<Settings>(r#"{ "ahead": false, "effort": "low" }"#).unwrap().cleaned();
+        assert_eq!((off.effort.as_str(), off.ahead), ("low", false));
+    }
+
+    #[test]
+    fn the_microphone_key_is_end_unless_it_cannot_be() {
+        // settings an older ClaudeDo wrote have none: End, as ClaudeDo ships with
+        let (old, lost) = Settings::read(r#"{ "hotkey": "Home", "revision": 1 }"#).unwrap();
+        assert_eq!((old.mic_key.as_str(), lost), ("End", vec![]));
+        // one of the user's own, or none at all, stays
+        let (own, lost) = Settings::read(r#"{ "hotkey": "Home", "mic_key": "Ctrl+Alt+M", "revision": 1 }"#).unwrap();
+        assert_eq!((own.mic_key.as_str(), lost), ("Ctrl+Alt+M", vec![]));
+        let (none, lost) = Settings::read(r#"{ "hotkey": "Home", "mic_key": "", "revision": 1 }"#).unwrap();
+        assert_eq!((none.mic_key.as_str(), lost), ("", vec![]));
+        // keys Windows cannot be asked for are End again
+        let (odd, lost) = Settings::read(r#"{ "hotkey": "Home", "mic_key": "Shift+K", "revision": 1 }"#).unwrap();
+        assert_eq!((odd.mic_key.as_str(), lost), ("End", vec!["mic_key"]));
+        // who has End as the hotkey gets no microphone key: the hotkey stays as it was
+        let (end, lost) = Settings::read(r#"{ "hotkey": "End", "revision": 1 }"#).unwrap();
+        assert_eq!((end.hotkey.as_str(), end.mic_key.as_str(), lost), ("End", "", vec!["mic_key"]));
+        // the falling ASCII lines are gone since 0.4.9: who had them gets the stars
+        let (rain, lost) = Settings::read(r#"{ "background": "rain", "revision": 1 }"#).unwrap();
+        assert_eq!((rain.background.as_str(), lost), ("sky", vec!["background"]));
+        for name in ["aurora", "silk", "marble", "ember", "tide", "haze"] {
+            assert_eq!(Settings { background: name.into(), ..Settings::default() }.cleaned().background, name);
+        }
+    }
+
+    #[test]
+    fn settings_of_an_older_claudedo_are_brought_up_to_date_once() {
+        // a file as 0.3.4 wrote it: it does not say how far it was brought
+        let written = r#"{ "hotkey": "Ctrl+Delete", "model": "claude-opus-5-5", "background": "sky", "tools": { "powershell": false, "files": false, "system": false }, "window": { "x": 1, "y": 2, "width": 525, "height": 775 } }"#;
+        let mut old: Settings = serde_json::from_str(written).unwrap();
+        assert_eq!((old.hotkey.as_str(), old.revision), ("Ctrl+Delete", 0));
+        assert!(old.renewed());
+        assert_eq!((old.hotkey.as_str(), old.revision), ("Home", REVISION));
+        // the rest is left as it was
+        assert_eq!(old.window, Some(Bounds { x: 1, y: 2, width: 525, height: 775 }));
+        // once: whoever goes back to the old keys afterwards keeps them
+        old.hotkey = "Ctrl+Delete".into();
+        assert!(!old.renewed());
+        assert_eq!(old.hotkey, "Ctrl+Delete");
+        // a shortcut the user picked themselves is left alone
+        let mut own: Settings = serde_json::from_str(r#"{ "hotkey": "Ctrl+Alt+K" }"#).unwrap();
+        assert!(own.renewed());
+        assert_eq!((own.hotkey.as_str(), own.revision), ("Ctrl+Alt+K", REVISION));
+        // fresh settings come with the Home key and need nothing
+        let mut fresh = Settings::default();
+        assert_eq!(fresh.hotkey, "Home");
+        assert!(!fresh.renewed());
+        // and what is written down is read back the same
+        let text = serde_json::to_string(&old).unwrap();
+        assert_eq!(serde_json::from_str::<Settings>(&text).unwrap(), old);
+    }
+
+    #[test]
+    fn settings_are_read_value_by_value() {
+        // a file as ClaudeDo writes it comes back the same, and nothing fell back
+        let saved = Settings {
+            hotkey: "Ctrl+Alt+K".into(),
+            mic_key: "End".into(),
+            model: "claude-sonnet-5-5".into(),
+            effort: "low".into(),
+            ahead: false,
+            background: "tide".into(),
+            theme: "gold".into(),
+            tools: Tools { powershell: true, files: false, system: true, web: false },
+            watch: false,
+            rules: "Answer in Dutch.\nNever close a window I did not ask you to close.".into(),
+            voice: "nl".into(),
+            auto_send: true,
+            window: Some(Bounds { x: 1216, y: 213, width: 537, height: 824 }),
+            revision: REVISION,
+        };
+        let text = serde_json::to_string_pretty(&saved).unwrap();
+        assert_eq!(Settings::read(&text).unwrap(), (saved.clone(), vec![]));
+        // also with the mark an editor may put in front of the text
+        assert_eq!(Settings::read(&format!("\u{feff}{text}")).unwrap(), (saved.clone(), vec![]));
+
+        // one value that cannot be read costs that value and no other
+        let odd = text.replace(r#""ahead": false"#, r#""ahead": "no""#);
+        let (read, lost) = Settings::read(&odd).unwrap();
+        assert_eq!(lost, vec!["ahead"]);
+        assert_eq!(read, Settings { ahead: true, ..saved.clone() });
+
+        // a value ClaudeDo does not know falls back and is named, the rest stays
+        let odd = text.replace(r#""background": "tide""#, r#""background": "lava""#).replace(r#""effort": "low""#, r#""effort": "max""#);
+        let (read, lost) = Settings::read(&odd).unwrap();
+        assert_eq!(lost, vec!["background", "effort"]);
+        assert_eq!(read, Settings { background: "sky".into(), effort: String::new(), ..saved.clone() });
+
+        // a shortcut Windows cannot be asked for is none: Home, and it is named
+        let odd = text.replace("Ctrl+Alt+K", "Shift+K");
+        let (read, lost) = Settings::read(&odd).unwrap();
+        assert_eq!((read.hotkey.as_str(), lost), ("Home", vec!["hotkey"]));
+        let odd = text.replace(r#""hotkey": "Ctrl+Alt+K""#, r#""hotkey": 7"#);
+        let (read, lost) = Settings::read(&odd).unwrap();
+        assert_eq!((read.hotkey.as_str(), lost), ("Home", vec!["hotkey"]));
+
+        // switches that cannot be read are off, a place that cannot be read is none
+        let odd = text.replace(r#""powershell": true"#, r#""powershell": "yes""#).replace(r#""width": 537"#, r#""width": "wide""#);
+        let (read, lost) = Settings::read(&odd).unwrap();
+        assert_eq!(lost, vec!["tools", "window"]);
+        assert_eq!((read.tools, read.window), (Tools::NONE, None));
+        assert_eq!((read.model.as_str(), read.effort.as_str(), read.ahead), ("claude-sonnet-5-5", "low", false));
+
+        // what a newer ClaudeDo added is passed by, and a value that is not there is ClaudeDo's own
+        let (read, lost) = Settings::read(r#"{ "model": "claude-haiku-5-5", "longestWait": 2, "revision": 1 }"#).unwrap();
+        assert!(lost.is_empty());
+        assert_eq!(read, Settings { model: "claude-haiku-5-5".into(), ..Settings::default() });
+        // no word for how much Claude thinks is a choice, not something that fell back
+        assert!(Settings::read(r#"{ "effort": "" }"#).unwrap().1.is_empty());
+
+        // a file that does not say how far it was brought is an older ClaudeDo's
+        let (mut old, lost) = Settings::read(r#"{ "hotkey": "Ctrl+Delete" }"#).unwrap();
+        assert!(lost.is_empty());
+        assert_eq!(old.revision, 0);
+        assert!(old.renewed());
+        assert_eq!(old.hotkey, "Home");
+        // one that says it in a way that cannot be read is not brought up to date by a guess
+        let (mut odd, lost) = Settings::read(r#"{ "hotkey": "Ctrl+Delete", "revision": "one" }"#).unwrap();
+        assert_eq!(lost, vec!["revision"]);
+        assert!(!odd.renewed());
+        assert_eq!(odd.hotkey, "Ctrl+Delete");
+
+        // and what is no settings file at all is said to be none
+        for none in ["", "{", "[1, 2]", "\"sky\"", "7", "null", r#"{ "hotkey": "Home" "#] {
+            assert!(Settings::read(none).is_err(), "{none}");
+        }
+    }
+
+    #[test]
+    fn the_users_own_rules_are_kept_as_text_and_nothing_else() {
+        // ClaudeDo ships with none, and with the watch on waits
+        let fresh = Settings::default();
+        assert_eq!((fresh.rules.as_str(), fresh.watch), ("", true));
+        // settings an older ClaudeDo wrote say nothing about either
+        let (old, lost) = Settings::read(r#"{ "hotkey": "Home", "model": "claude-sonnet-5-5", "revision": 1 }"#).unwrap();
+        assert!(lost.is_empty());
+        assert_eq!((old.rules.as_str(), old.watch), ("", true));
+        // what the user wrote comes back as written, line by line
+        let own = Settings { rules: "  Answer in Dutch.\r\nNever reboot a server.\r\n\r\n".into(), ..Settings::default() }.cleaned();
+        assert_eq!(own.rules, "Answer in Dutch.\nNever reboot a server.");
+        let text = serde_json::to_string(&own).unwrap();
+        assert_eq!(Settings::read(&text).unwrap(), (own.clone(), vec![]));
+        // a tab stays, what is no text goes
+        assert_eq!(tidy("a\tb\u{0}c\u{1b}[0m\u{7f}"), ("a\tbc[0m".to_string(), false));
+        assert_eq!(tidy("one\rtwo"), ("one\ntwo".to_string(), false));
+        assert_eq!(tidy(" \n\t "), (String::new(), false));
+        // letters of every kind count as one each
+        let most = "\u{e9}".repeat(MOST_RULES);
+        assert_eq!(tidy(&most), (most.clone(), false));
+        // rules that are too long lose their end, and reading a file names that
+        let long = format!("{most}x");
+        assert_eq!(tidy(&long), (most.clone(), true));
+        let (read, lost) = Settings::read(&serde_json::to_string(&Settings { rules: long, ..Settings::default() }).unwrap()).unwrap();
+        assert_eq!(lost, vec!["rules"]);
+        assert_eq!(read.rules, most);
+        // rules or a switch that cannot be read cost that value and no other
+        let (read, lost) = Settings::read(r#"{ "model": "claude-sonnet-5-5", "rules": ["a"], "watch": "yes" }"#).unwrap();
+        assert_eq!(lost, vec!["watch", "rules"]);
+        assert_eq!((read.rules.as_str(), read.watch, read.model.as_str()), ("", true, "claude-sonnet-5-5"));
+        // and the switch stays off for whoever put it off
+        assert!(!Settings::read(r#"{ "watch": false }"#).unwrap().0.watch);
+    }
+
+    #[test]
+    fn the_language_to_talk_in_is_a_short_code_or_none() {
+        // ClaudeDo ships with none, and so do settings an older ClaudeDo wrote:
+        // the language Windows is shown in
+        assert_eq!(Settings::default().voice, "");
+        let (old, lost) = Settings::read(r#"{ "hotkey": "Home", "revision": 1 }"#).unwrap();
+        assert!(lost.is_empty());
+        assert_eq!(old.voice, "");
+        for known in ["", "auto", "nl", "en", "haw"] {
+            let (read, lost) = Settings::read(&format!(r#"{{ "voice": "{known}" }}"#)).unwrap();
+            assert!(lost.is_empty(), "{known}");
+            assert_eq!(read.voice, known);
+        }
+        // anything else falls back to none and is named, the rest stays
+        for odd in ["Dutch", "nl-NL", "NL", "n", "n1", "../x", " nl"] {
+            let (read, lost) = Settings::read(&format!(r#"{{ "model": "claude-sonnet-5-5", "voice": "{odd}" }}"#)).unwrap();
+            assert_eq!(lost, vec!["voice"], "{odd}");
+            assert_eq!((read.voice.as_str(), read.model.as_str()), ("", "claude-sonnet-5-5"));
+        }
+        let (read, lost) = Settings::read(r#"{ "voice": 7 }"#).unwrap();
+        assert_eq!((read.voice.as_str(), lost), ("", vec!["voice"]));
+        assert_eq!(Settings { voice: "Dutch".into(), ..Settings::default() }.cleaned().voice, "");
+    }
+
+    #[test]
+    fn the_settings_in_a_line() {
+        assert_eq!(
+            Settings::default().in_a_line(),
+            "shortcut Home, microphone key End, model claude-opus-5-5, thinking as the model does, claude's side started ahead on, background sky, colour violet, tools powershell=false files=false system=false web=true, talking in the language of Windows, sent after talking off, waits end when the screen is ready on, own rules none"
+        );
+        assert!(Settings { voice: "nl".into(), ..Settings::default() }.in_a_line().contains("web=true, talking in nl, sent after talking off, waits end"));
+        assert!(Settings { auto_send: true, ..Settings::default() }.in_a_line().contains(", sent after talking on, "));
+        // an older file has no such setting: the text waits in the box
+        assert!(!Settings::read(r#"{ "voice": "nl" }"#).unwrap().0.auto_send);
+        assert!(Settings { voice: "auto".into(), ..Settings::default() }.in_a_line().contains("talking in any language,"));
+        // of the user's own rules the log gets the length and never a word
+        let ruled = Settings { watch: false, rules: "Answer in Dutch.".into(), ..Settings::default() };
+        assert!(ruled.in_a_line().ends_with("waits end when the screen is ready off, own rules 16 characters"));
+        assert!(!ruled.in_a_line().contains("Dutch"));
+        assert_eq!(Settings { rules: "x".into(), ..Settings::default() }.rules_in_a_word(), "1 character");
+        let own = Settings { effort: "low".into(), ahead: false, tools: Tools { files: true, ..Tools::default() }, ..Settings::default() };
+        assert!(own.in_a_line().contains("thinking low, claude's side started ahead off, background sky, colour violet, tools powershell=false files=true system=false web=true,"));
+        let offline = Settings { tools: Tools::NONE, ..Settings::default() };
+        assert!(offline.in_a_line().contains("system=false web=false,"));
+    }
+
+    #[test]
+    fn searching_the_web_is_on_until_the_user_switches_it_off() {
+        // ClaudeDo ships with it on, and with the three that reach into this PC off
+        assert_eq!(Tools::default(), Tools { powershell: false, files: false, system: false, web: true });
+        assert_eq!(Settings::default().tools, Tools::default());
+        // a settings file from before 0.4.2 does not name it: it is on, and the rest is as saved
+        let (old, lost) = Settings::read(r#"{ "model": "claude-sonnet-5-5", "tools": { "powershell": false, "files": true, "system": false }, "revision": 1 }"#).unwrap();
+        assert!(lost.is_empty());
+        assert_eq!(old.tools, Tools { powershell: false, files: true, system: false, web: true });
+        // and so is a file that names no switches at all
+        assert_eq!(Settings::read(r#"{ "model": "claude-sonnet-5-5" }"#).unwrap().0.tools, Tools::default());
+        // whoever switched it off keeps it off, also after it was written down and read back
+        let (off, lost) = Settings::read(r#"{ "tools": { "powershell": false, "files": false, "system": false, "web": false } }"#).unwrap();
+        assert!(lost.is_empty());
+        assert_eq!(off.tools, Tools::NONE);
+        let text = serde_json::to_string(&off).unwrap();
+        assert!(text.contains(r#""web":false"#));
+        assert_eq!(Settings::read(&text).unwrap().0.tools, Tools::NONE);
+        // switches that cannot be read are off, this one too
+        for odd in [r#"{ "tools": { "web": "yes" } }"#, r#"{ "tools": { "powershell": 1, "web": true } }"#, r#"{ "tools": "all" }"#] {
+            let (read, lost) = Settings::read(odd).unwrap();
+            assert_eq!(lost, vec!["tools"], "{odd}");
+            assert_eq!(read.tools, Tools::NONE, "{odd}");
+        }
+    }
+
+    #[test]
+    fn a_settings_file_that_cannot_be_read_is_kept_before_anything_is_written() {
+        let dir = std::env::temp_dir().join(format!("claudedo-settings-test-{}", now_ms()));
+        let file = dir.join(SETTINGS);
+        let aside = dir.join(AS_FOUND);
+        let own = Settings { model: "claude-sonnet-5-5".into(), effort: "low".into(), ..Settings::default() };
+
+        // a first start: no file, ClaudeDo's own settings, nothing kept aside
+        let store = Store::open(dir.clone());
+        assert_eq!(store.settings(), Settings::default());
+        assert!(!file.exists() && !aside.exists());
+        store.save_settings(&own).unwrap();
+
+        // the next start reads what was saved, and keeps nothing aside
+        let store = Store::open(dir.clone());
+        assert_eq!(store.settings(), own);
+        assert!(!aside.exists());
+
+        // one value of the file cannot be used: the rest is read, and the file as it was is kept
+        let odd = fs::read_to_string(&file).unwrap().replace(r#""background": "sky""#, r#""background": "lava""#);
+        fs::write(&file, &odd).unwrap();
+        let store = Store::open(dir.clone());
+        assert_eq!(store.settings(), own);
+        assert_eq!(fs::read_to_string(&aside).unwrap(), odd);
+        // so writing the settings afterwards loses nothing
+        store.save_settings(&own).unwrap();
+        assert_eq!(fs::read_to_string(&aside).unwrap(), odd);
+
+        // no settings file at all, and not even text: ClaudeDo's own settings, the file kept as it was
+        for broken in [&b"{ \"model\": \"claude-sonnet-5-5\""[..], &[0xff, 0xfe, 0x00, 0x7b][..]] {
+            fs::write(&file, broken).unwrap();
+            let store = Store::open(dir.clone());
+            assert_eq!(store.settings(), Settings::default());
+            assert_eq!(fs::read(&aside).unwrap(), broken);
+            store.save_settings(&own).unwrap();
+        }
+
+        // a file that cannot even be opened is not written over for as long as ClaudeDo runs
+        fs::remove_file(&file).unwrap();
+        fs::create_dir(&file).unwrap();
+        let store = Store::open(dir.clone());
+        assert_eq!(store.settings(), Settings::default());
+        assert_eq!(store.save_settings(&own).unwrap_err(), UNREAD);
+        assert!(file.is_dir());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_stop_survives_what_else_is_kept_next_to_it() {
+        let dir = std::env::temp_dir().join(format!("claudedo-state-test-{}", now_ms()));
+        let store = Store::open(dir.clone());
+        let note = dir.join("state.json");
+        assert_eq!((store.locked(), store.autostart_seen()), (false, None));
+        // how "Start with Windows" stands is written next to the stop, and neither costs the other
+        store.set_autostart_seen(true);
+        assert_eq!((store.locked(), store.autostart_seen()), (false, Some(true)));
+        store.set_locked(true);
+        assert_eq!((store.locked(), store.autostart_seen()), (true, Some(true)));
+        store.set_autostart_seen(false);
+        assert_eq!((store.locked(), store.autostart_seen()), (true, Some(false)));
+        store.set_locked(false);
+        assert_eq!((store.locked(), store.autostart_seen()), (false, Some(false)));
+        // the same answer again is not written again
+        let before = fs::metadata(&note).unwrap().modified().unwrap();
+        store.set_autostart_seen(false);
+        assert_eq!(fs::metadata(&note).unwrap().modified().unwrap(), before);
+        // a note an older ClaudeDo wrote says nothing about it, and an older ClaudeDo passes it by
+        fs::write(&note, r#"{ "locked": true }"#).unwrap();
+        assert_eq!((store.locked(), store.autostart_seen()), (true, None));
+        // a note that cannot be read means "stopped", and looking at the start-up list never writes over that
+        fs::write(&note, "{ \"locked\": tr").unwrap();
+        assert!(store.locked());
+        store.set_autostart_seen(true);
+        assert_eq!(fs::read_to_string(&note).unwrap(), "{ \"locked\": tr");
+        assert!(store.locked());
+        assert_eq!(store.autostart_seen(), None);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn chats_are_kept_and_found_again() {
+        let dir = std::env::temp_dir().join(format!("claudedo-test-{}", now_ms()));
+        let store = Store::open(dir.clone());
+        assert!(!store.locked());
+        let chat = store.create("first task\nmore").unwrap();
+        assert_eq!(chat.title, "first task");
+        let (index, _) = store.append(&chat.id, Item::user("first task\nmore")).unwrap();
+        assert_eq!(index, 0);
+        let (index, _) = store.append(&chat.id, Item::note("a note")).unwrap();
+        assert_eq!(index, 1);
+        assert_eq!(store.load(&chat.id).unwrap().items.len(), 2);
+        let heads = store.list();
+        assert_eq!(heads.len(), 1);
+        assert_eq!((heads[0].id.as_str(), heads[0].title.as_str(), heads[0].created_at), (chat.id.as_str(), "first task", chat.created_at));
+        let (index, step) = store.append(&chat.id, Item::step(1, "click", "Click at 10, 20", None)).unwrap();
+        assert_eq!((index, step.ok), (2, None));
+        // a step that was let through says nothing yet about how long it took
+        assert_eq!((step.held, step.took), (None, None));
+        assert!(!serde_json::to_string(&step).unwrap().contains("took"));
+        store.settle(&chat.id, index, false, Duration::from_millis(600), Duration::from_millis(1234)).unwrap();
+        let ended = store.load(&chat.id).unwrap().items[2].clone();
+        assert_eq!((ended.ok, ended.held, ended.took), (Some(false), Some(600), Some(1234)));
+        // only a step has an end to write down
+        assert!(store.settle(&chat.id, 0, true, Duration::ZERO, Duration::ZERO).is_err());
+        assert!(store.settle(&chat.id, 9, true, Duration::ZERO, Duration::ZERO).is_err());
+        // a chat an older ClaudeDo wrote has steps without these numbers
+        let old: Item = serde_json::from_str(r#"{ "kind": "step", "text": "Click at 1, 2", "at": 5, "n": 1, "tool": "click", "ok": true }"#).unwrap();
+        assert_eq!((old.held, old.took), (None, None));
+        store.set_locked(true);
+        assert!(store.locked());
+        store.delete(&chat.id).unwrap();
+        assert!(store.list().is_empty());
+        let _ = fs::remove_dir_all(dir);
+    }
+}

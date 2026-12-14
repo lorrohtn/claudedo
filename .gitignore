@@ -1,0 +1,9 @@
+# what a build makes
+/src-tauri/target/
+/src-tauri/gen/
+# installed with npm ci in engine/
+/engine/node_modules/
+# the speech model, 488 MB: see README.md
+/src-tauri/voice/*.bin
+# installers, attached to a GitHub release instead
+/release/

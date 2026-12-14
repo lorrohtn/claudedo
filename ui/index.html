@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>ClaudeDo</title>
+  <link rel="stylesheet" href="css/base.css">
+  <link rel="stylesheet" href="css/app.css">
+</head>
+<body>
+  <div id="shell" class="shell" data-view="home" data-run="idle">
+    <canvas id="field" class="field" aria-hidden="true"></canvas>
+
+    <header class="bar" data-tauri-drag-region>
+      <div class="bar__left" id="bar-left"></div>
+      <div class="bar__title" id="bar-title" data-tauri-drag-region></div>
+      <div class="bar__right">
+        <span class="bar__actions" id="bar-actions"></span>
+        <button class="icon-btn" id="hide" type="button" title="Hide this window" aria-label="Hide this window"></button>
+      </div>
+    </header>
+
+    <!-- The name, in every view. It never moves: only what is below it changes.
+         It is a second handle to drag the window by. -->
+    <div class="mast" id="mast" data-tauri-drag-region></div>
+
+    <main class="view" id="view"></main>
+
+    <!-- Shown in every view. While Claude thinks and answers, this window
+         stays where it is and you read along. Once Claude acts on the PC it is
+         away, and only looked at when you call it up. The stop is the Esc key,
+         anywhere on the PC, and never a button in here. -->
+    <div class="dock">
+      <div class="working">
+        <span class="pulse" aria-hidden="true"><span></span><span></span><span></span></span>
+        <div class="dock__text">
+          <p class="dock__title" id="working-title">Claude is thinking</p>
+          <p class="dock__more" id="working-step"></p>
+        </div>
+        <p class="dock__stop"><kbd class="key key--stop">Esc</kbd> stops Claude</p>
+      </div>
+      <div class="locked">
+        <div class="dock__text">
+          <p class="dock__title">Stopped</p>
+          <p class="dock__more">Claude can do nothing on this PC until you unlock.</p>
+        </div>
+        <button class="btn btn--primary" id="unlock" type="button">Unlock</button>
+      </div>
+    </div>
+
+    <footer class="status">
+      <span class="status__run" id="status-run" role="status">Ready</span>
+      <span class="status__hint" id="status-hint"></span>
+    </footer>
+  </div>
+  <script type="module" src="js/main.js"></script>
+</body>
+</html>

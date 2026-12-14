@@ -1,0 +1,83 @@
+/* Tokens, the typefaces and the page floor. Every reset sits in :where(), so a component rule always wins. */
+
+@font-face { font-family: "Inter"; font-style: normal; font-weight: 400; src: url("../fonts/inter-400.woff2") format("woff2"); }
+@font-face { font-family: "Inter"; font-style: normal; font-weight: 500; src: url("../fonts/inter-500.woff2") format("woff2"); }
+@font-face { font-family: "OpenDyslexic"; font-style: normal; font-weight: 400; src: url("../fonts/opendyslexic-400.woff2") format("woff2"); }
+@font-face { font-family: "OpenDyslexic"; font-style: normal; font-weight: 700; src: url("../fonts/opendyslexic-700.woff2") format("woff2"); }
+@font-face { font-family: "OpenDyslexic"; font-style: italic; font-weight: 400; src: url("../fonts/opendyslexic-400-italic.woff2") format("woff2"); }
+@font-face { font-family: "OpenDyslexic"; font-style: italic; font-weight: 700; src: url("../fonts/opendyslexic-700-italic.woff2") format("woff2"); }
+
+:root {
+  color-scheme: dark;
+
+  --ink: #0c0914;        /* the window */
+  --panel: #171027;      /* what is raised: the card you type in, your own messages */
+  --panel-hi: #231940;   /* a raised thing under the pointer, the chosen option */
+  --line: #2d2149;       /* borders */
+  --line-hi: #46357a;    /* a border that has the attention */
+  --text: #ece6fa;
+  --soft: #b9aed6;       /* text that steps back */
+  --dim: #8f84ae;        /* captions and hints */
+  --accent: #9146ff;     /* the one accent */
+  --accent-up: #a260ff;  /* the accent under the pointer */
+  --accent-hi: #b592ff;  /* the accent as small text */
+  --on-accent: #ffffff;
+  --accent-rgb: 145 70 255;
+  /* The colour of the theme in ten tones, darkest first (themes.js). These
+     are violet, the theme ClaudeDo starts in; the chosen theme sets them all. */
+  --tone-0: #22004a;
+  --tone-1: #350e66;
+  --tone-2: #4400aa;
+  --tone-3: #6222b5;
+  --tone-4: #7a36db;
+  --tone-5: #9146ff;
+  --tone-6: #a260ff;
+  --tone-7: #b592ff;
+  --tone-8: #d2c3ff;
+  --tone-9: #ede7ff;
+  --stop: #ff3d5a;       /* only for the emergency stop and what failed: the same in every theme */
+
+  --font-ui: "Inter", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  /* What Claude says: the typeface the Claude app calls "Dyslexic friendly".
+     It comes with the program, so it is always there; a character it does
+     not have is taken from the typeface of the window. */
+  --font-read: "OpenDyslexic", "Inter", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  --font-mono: "Cascadia Mono", "Cascadia Code", Consolas, monospace;
+
+  --gap: 16px;
+  --ease: 0.12s;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root { --ease: 0s; }
+}
+
+:where(*, *::before, *::after) { box-sizing: border-box; }
+
+:where(html, body) { height: 100%; margin: 0; }
+
+:where(body) {
+  overflow: hidden;
+  background: var(--ink);
+  color: var(--text);
+  font: 400 13px / 20px var(--font-ui);
+  font-synthesis: none;
+  user-select: none;
+}
+
+:where(h1, h2, h3, p, ol, ul, pre) { margin: 0; padding: 0; font: inherit; }
+:where(ol, ul) { list-style: none; }
+:where(b, strong, kbd) { font: inherit; }
+
+:where(button, input, textarea) {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+}
+
+:where(button) { cursor: pointer; }
+:where(:focus-visible) { outline: 2px solid var(--accent-hi); outline-offset: 2px; }

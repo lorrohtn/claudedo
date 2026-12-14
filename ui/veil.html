@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ClaudeDo</title>
+  <!-- Not base.css: that one lays a dark floor under the page, and this page is see-through. -->
+  <link rel="stylesheet" href="css/veil.css">
+</head>
+<body>
+  <!-- What ClaudeDo draws over one screen while Claude works. Nothing in here
+       can be clicked or typed in: the window that shows it lets the mouse
+       through and never has the keyboard. -->
+  <div class="veil__edge" aria-hidden="true"></div>
+
+  <!-- The note: how to stop Claude and, from Claude's first step on, which
+       step it is at, how long the task has run and what the step does. -->
+  <div class="veil__note">
+    <p>Press <kbd class="veil__key">Esc</kbd> to stop Claude</p>
+    <p class="veil__step" id="step" hidden><span id="step-n"></span><span class="veil__clock" id="step-clock"></span><span class="veil__what" id="step-what"></span></p>
+  </div>
+
+  <!-- Claude's own pointer. Its tip is the place it points at. -->
+  <div class="veil__pointer" id="pointer" hidden>
+    <svg class="veil__arrow" viewBox="0 0 24 24" width="24" height="24" aria-hidden="true">
+      <path d="M3 3 L7.6 20.4 L11.2 13.2 L20.4 10.2 Z"/>
+    </svg>
+    <span class="veil__name">Claude<span class="veil__dots" aria-hidden="true"><i></i><i></i><i></i></span></span>
+  </div>
+
+  <script type="module" src="js/veil.js"></script>
+</body>
+</html>

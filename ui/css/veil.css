@@ -1,0 +1,200 @@
+/* What ClaudeDo draws over a screen while Claude works: a line around it, a
+   note at the top and Claude's own pointer. The page itself is see-through, so
+   it stands apart from base.css, which paints a dark floor under everything
+   and asks the browser for a dark page. */
+
+@font-face { font-family: "Inter"; font-style: normal; font-weight: 500; src: url("../fonts/inter-500.woff2") format("woff2"); }
+
+:root {
+  /* the accent of the window itself, flat, and what stands on it: violet
+     until veil.js puts in the colour of the chosen theme (themes.js) */
+  --accent: #9146ff;
+  --on-accent: #ffffff;
+  --glow: 145 70 255;
+  --paper: #ffffff;
+  --shade: 12 9 20;
+
+  --land: cubic-bezier(0.22, 0.8, 0.24, 1);   /* quick away, soft arrival */
+}
+
+:where(*, *::before, *::after) { box-sizing: border-box; }
+:where(html, body) { height: 100%; margin: 0; background: transparent; }
+
+:where(body) {
+  overflow: hidden;
+  color: var(--paper);
+  font: 500 13px / 18px "Inter", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  font-synthesis: none;
+  user-select: none;
+  cursor: default;
+}
+
+:where(p) { margin: 0; }
+:where(kbd) { font: inherit; }
+
+/* ---------------------------------------------------------------- the line around the screen */
+
+.veil__edge {
+  position: fixed;
+  inset: 0;
+  /* The line, and a glow that starts beside it at the full colour and fades
+     out evenly: 98% at the line, 79% at 6 px, 56% at 10, 37% at 15, 24% at
+     20, 10% at 30, 4% at 40, 2% at 50 and 1% at 60, where the eye has lost
+     it. No single shadow falls off like that, so five are stacked, each
+     about twice as soft as the one before. Together they stay within some
+     two points of that fade, and nowhere does the glow get stronger again. */
+  box-shadow:
+    inset 0 0 0 3px var(--accent),
+    inset 0 0 2px 4px rgb(var(--glow) / 1),
+    inset 0 0 5px 7px rgb(var(--glow) / 0.64),
+    inset 0 0 12px 11px rgb(var(--glow) / 0.47),
+    inset 0 0 26px 15px rgb(var(--glow) / 0.45),
+    inset 0 0 52px 25px rgb(var(--glow) / 0.11);
+  opacity: 0;
+  transition: opacity 0.45s ease-out;
+}
+
+/* ---------------------------------------------------------------- the note: a tab that hangs from the line */
+
+.veil__note {
+  position: fixed;
+  top: 0;
+  left: 50%;
+  padding: 7px 16px 8px;
+  border-radius: 0 0 12px 12px;
+  background: var(--accent);
+  color: var(--on-accent);
+  box-shadow: 0 0 20px rgb(var(--glow) / 0.55);
+  white-space: nowrap;
+  text-align: center;
+  opacity: 0;
+  transform: translate(-50%, -100%);
+  transition: opacity 0.45s ease-out, transform 0.45s var(--land);
+}
+
+/* Which step Claude is at, how long the task has run and what the step does.
+   The line has one width whatever it says, so the note does not jump from
+   step to step; what does not fit ends in three dots. */
+.veil__step {
+  display: flex;
+  gap: 12px;
+  width: 340px;
+  margin-top: 3px;
+  padding-top: 4px;
+  /* a hairline in the colour of the text, so it shows on a light accent too */
+  border-top: 1px solid color-mix(in srgb, var(--on-accent) 28%, transparent);
+  font-size: 11.5px;
+  line-height: 15px;
+  text-align: left;
+}
+
+.veil__step[hidden] { display: none; }
+.veil__step span { flex: none; }
+/* every digit as wide as the next: the clock ticks without the line moving */
+.veil__clock { font-variant-numeric: tabular-nums; }
+.veil__step .veil__what { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+
+.veil__key {
+  display: inline-block;
+  margin: 0 3px;
+  padding: 0 7px;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--on-accent) 22%, transparent);
+}
+
+.veil--on .veil__edge { opacity: 1; }
+.veil--on .veil__note { opacity: 1; transform: translate(-50%, 0); }
+
+/* ---------------------------------------------------------------- Claude's pointer */
+
+.veil__pointer {
+  position: fixed;
+  top: 0;
+  left: 0;
+  /* how long it takes over the way it is sent on: the page sets it per move */
+  --glide: 0ms;
+  transition: transform var(--glide) var(--land);
+  will-change: transform;
+  animation: veil-arrive 0.2s ease-out both;
+}
+
+.veil__pointer[hidden] { display: none; }
+
+/* the tip of the arrow is at 3, 3 of its own box */
+.veil__arrow {
+  position: absolute;
+  top: -3px;
+  left: -3px;
+  overflow: visible;
+  filter: drop-shadow(0 1px 2px rgb(var(--shade) / 0.5));
+  transform-origin: 3px 3px;
+}
+
+.veil__arrow path {
+  fill: var(--accent);
+  stroke: var(--paper);
+  stroke-width: 3;
+  stroke-linejoin: round;
+  paint-order: stroke;
+}
+
+.veil__name {
+  position: absolute;
+  top: 19px;
+  left: 15px;
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px 3px;
+  border-radius: 4px 9px 9px 9px;
+  background: var(--accent);
+  color: var(--on-accent);
+  box-shadow: 0 1px 3px rgb(var(--shade) / 0.45);
+  font-size: 11.5px;
+  line-height: 15px;
+  white-space: nowrap;
+}
+
+/* three dots behind the name while Claude types */
+.veil__dots { display: none; gap: 3px; margin-left: 6px; }
+.veil__pointer[data-typing] .veil__dots { display: inline-flex; }
+
+.veil__dots i {
+  width: 3.5px;
+  height: 3.5px;
+  border-radius: 50%;
+  background: currentColor;
+  animation: veil-dot 1.1s ease-in-out infinite;
+}
+
+.veil__dots i:nth-child(2) { animation-delay: 0.16s; }
+.veil__dots i:nth-child(3) { animation-delay: 0.32s; }
+
+/* the mouse button went down: the arrow dips and a ring opens around its tip */
+.veil__pointer[data-down] .veil__arrow { animation: veil-dip 0.24s ease-out var(--after, 0ms) both; }
+
+.veil__ring {
+  position: fixed;
+  width: 46px;
+  height: 46px;
+  margin: -23px 0 0 -23px;
+  border: 2.5px solid var(--accent);
+  border-radius: 50%;
+  box-shadow: 0 0 0 1px rgb(255 255 255 / 0.75), inset 0 0 0 1px rgb(255 255 255 / 0.75);
+  opacity: 0;
+  /* not shown before its turn: a ring may have to wait for the pointer to arrive */
+  animation: veil-press 0.5s var(--land) forwards;
+}
+
+@keyframes veil-arrive { from { opacity: 0; } to { opacity: 1; } }
+@keyframes veil-dot { 0%, 60%, 100% { opacity: 0.35; } 30% { opacity: 1; } }
+@keyframes veil-dip { 0% { transform: scale(1); } 40% { transform: scale(0.84); } 100% { transform: scale(1); } }
+@keyframes veil-press { from { opacity: 0.95; transform: scale(0.18); } to { opacity: 0; transform: scale(1); } }
+
+/* Less motion asked for: the pointer still travels, because the way it goes
+   is what it is there to show. What only dresses things up stands still. */
+@media (prefers-reduced-motion: reduce) {
+  .veil__note { transition: opacity 0.45s ease-out; transform: translate(-50%, 0); }
+  .veil__dots i { animation: none; opacity: 0.8; }
+  .veil__pointer[data-down] .veil__arrow { animation: none; }
+  @keyframes veil-press { from { opacity: 0.95; transform: scale(1); } to { opacity: 0; transform: scale(1); } }
+}

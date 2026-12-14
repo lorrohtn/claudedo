@@ -1,0 +1,1025 @@
+//! What Claude may do with which tool, and how a tool call reads in a chat.
+//!
+//! Three layers keep Claude to this list, and this file feeds all three:
+//!   - the engine is started with only the tools of `engine_tools`, and the
+//!     one tool it loads without being asked is taken out of Claude's sight
+//!     (`hidden`)
+//!   - Claude's side is told that only the names of `allowed` may run, and
+//!     that anything else is refused without asking; of Claude Code's own
+//!     tools it loads none but the web search, and that one only with the
+//!     user's switch on (`claude_code_tools`)
+//!   - every single call passes `judge` before it runs
+//! Nothing in here touches Windows, so all of it can be tested.
+
+use std::time::Duration;
+
+use serde_json::Value;
+
+use crate::keys;
+use crate::store::Tools;
+
+/// The engine's tools carry this in front of their name on Claude's side.
+pub const ENGINE: &str = "mcp__windows__";
+/// ClaudeDo's own tools: the vault, the keyboard and the wait.
+pub const OWN: &str = "mcp__claudedo__";
+/// Claude Code's own web search, since 0.4.2: Claude looks something up the
+/// way it does in the Claude app. It is the one tool of Claude Code itself
+/// that Claude gets here, and only with the user's switch on. The search is
+/// run on Anthropic's side: on this PC it starts nothing, opens nothing and
+/// touches neither the screen nor a file.
+pub const WEB: &str = "WebSearch";
+
+/// Eyes, mouse, windows and the clipboard: what Claude always has from the
+/// engine. The clipboard only to put text on it, since 0.4.7 (`judge`). The
+/// engine's own Wait is not among them since 0.4.2: a wait is ClaudeDo's own
+/// tool, which ends as soon as the screen is ready (watch.rs).
+const BASE: [&str; 9] = ["Screenshot", "Snapshot", "DisplayInventory", "WaitFor", "Click", "Scroll", "Move", "Clipboard", "App"];
+
+/// The shortest and the longest wait Claude may ask for, in seconds.
+pub const SHORTEST_WAIT: f64 = 0.5;
+pub const LONGEST_WAIT: f64 = 60.0;
+
+/// The engine's tools that use the mouse. They only run while the Esc key can
+/// be heard.
+const HANDS: [&str; 3] = ["Click", "Scroll", "Move"];
+
+/// The engine's tools that press keys. ClaudeDo never asks the engine for
+/// them: every key goes through ClaudeDo's own two tools, type_text and
+/// press_keys (keys.rs).
+const KEYBOARD: [&str; 4] = ["Type", "Shortcut", "MultiSelect", "MultiEdit"];
+
+/// The tools the engine is asked to load. What is not named here it does not
+/// load, with one exception (see `hidden`). Left out for good are the four of
+/// `KEYBOARD`, Wait (ClaudeDo waits itself), Scrape (the engine fetching web
+/// pages) and Notification (it is sent through PowerShell).
+pub fn engine_tools(switches: Tools) -> Vec<&'static str> {
+    let mut tools = BASE.to_vec();
+    if switches.powershell {
+        tools.push("PowerShell");
+    }
+    if switches.files {
+        tools.push("FileSystem");
+    }
+    if switches.system {
+        tools.push("Registry");
+        tools.push("Process");
+    }
+    tools
+}
+
+/// Tool names that are taken out of what Claude gets to see. The engine loads
+/// ControlStatus whatever it is asked for: the door to its own take-over
+/// layer. ClaudeDo starts the engine with that layer off (here the stop is
+/// the Esc key), so the tool has nothing to say or do. `judge` refuses it as
+/// well, should it ever be called.
+pub fn hidden() -> Vec<String> {
+    vec![format!("{ENGINE}ControlStatus")]
+}
+
+/// The tools of Claude Code itself that Claude's side is asked to load. None
+/// of them reaches this PC: no shell, no files, no fetching of pages. Only
+/// the web search, and only with the user's switch on.
+pub fn claude_code_tools(switches: Tools) -> Vec<&'static str> {
+    if switches.web {
+        vec![WEB]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Every tool name that may run, as Claude's side spells them.
+pub fn allowed(switches: Tools) -> Vec<String> {
+    let mut names: Vec<String> = engine_tools(switches).iter().map(|tool| format!("{ENGINE}{tool}")).collect();
+    for own in ["list_logins", "type_login", "type_text", "press_keys", "wait"] {
+        names.push(format!("{OWN}{own}"));
+    }
+    names.extend(claude_code_tools(switches).iter().map(|tool| tool.to_string()));
+    names
+}
+
+/// How many times press_keys is asked to press: 1 when it does not say.
+pub fn times(input: &Value) -> u64 {
+    match input.get("times") {
+        None | Some(Value::Null) => 1,
+        Some(times) => times.as_u64().unwrap_or(0),
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Verdict {
+    /// Go ahead. `hands`: the call uses the mouse or the keyboard, or moves a
+    /// window; it does not run where the Esc key cannot be heard. `own_esc`:
+    /// the call presses Esc itself, which must not count as the user's stop.
+    Allow { hands: bool, own_esc: bool },
+    /// No, and the sentence Claude gets to read.
+    Deny(String),
+}
+
+fn look() -> Verdict {
+    Verdict::Allow { hands: false, own_esc: false }
+}
+
+/// What Claude reads when it asks the 1Password CLI for something itself.
+const NO_OP: &str = "ClaudeDo does not let you use the 1Password command line (op) or a 1Password secret reference (op://). The user's 1Password logins go only through type_login, and you are never shown one. Nothing was done. Do not look for another way: when a task needs this, say so in your report.";
+/// What Claude reads when it wants to start or switch to 1Password itself.
+const NO_1PASSWORD: &str = "1Password is the user's own: ClaudeDo does not let you start it or bring it to the front. Nothing was done. The user's 1Password logins go only through list_logins and type_login.";
+
+/// What Claude reads when it asks what is on the clipboard. Since 0.4.7
+/// Claude does not read it: what the user copies can be a password. Putting
+/// text on it stays, and so does pasting: a paste is a key press, and the
+/// program in front takes the clipboard itself, without Claude.
+const NO_CLIPBOARD: &str = "ClaudeDo does not let you read the clipboard: what the user copies can be a password. Nothing was read. You can still put text on it (Clipboard with mode set) and paste with press_keys ctrl+v: the program in front takes it from the clipboard itself. To read text exactly, use Snapshot, or a Screenshot of that region.";
+/// What Claude reads when a command or a script would reach the clipboard.
+const NO_CLIPBOARD_COMMAND: &str = "ClaudeDo does not let a command, a script or a program you start reach the clipboard. Nothing was done. Put text on it with Clipboard in mode set, and paste with press_keys ctrl+v.";
+
+/// Does this command or script reach the clipboard? Every mention of it
+/// counts (Get-Clipboard, Set-Clipboard, the clipboard of .NET, of Windows
+/// and of Win32), and so does gcb, PowerShell's short name for reading it.
+/// Like `asks_1password` this reads text: a command that spells it in some
+/// other way is not seen.
+fn reaches_clipboard(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    if lower.contains("clipboard") {
+        return true;
+    }
+    let chars: Vec<char> = lower.chars().collect();
+    (0..chars.len()).any(|at| chars.get(at..at + 3) == Some(&['g', 'c', 'b'][..]) && edge(at.checked_sub(1).and_then(|before| chars.get(before)).copied()) && edge(chars.get(at + 3).copied()))
+}
+
+/// The words of the 1Password CLI that ask it for something: "op" followed by one of these.
+const OP_WORDS: [&str; 21] = [
+    "read", "item", "items", "account", "signin", "signout", "inject", "run", "vault", "whoami", "document", "user", "group", "plugin", "connect", "service-account", "events-api", "environment", "update", "completion", "--help",
+];
+
+/// Does this end a word: nothing, or a character that is no part of a name?
+fn edge(c: Option<char>) -> bool {
+    c.is_none_or(|c| !(c.is_alphanumeric() || c == '_' || c == '-' || c == '.'))
+}
+
+/// Does this text ask the 1Password CLI for something, or name a secret in
+/// 1Password? "op" counts at the start of a command only (the start of the
+/// text or of a line, or after ; | & ( { = or a quote, with a path in front
+/// of it or not), followed by one of its own words, so "klik op account" in
+/// a sentence does not count. "op.exe" and "op://" count anywhere.
+pub fn asks_1password(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    if lower.contains("op://") {
+        return true;
+    }
+    const OP: [char; 2] = ['o', 'p'];
+    const OP_EXE: [char; 6] = ['o', 'p', '.', 'e', 'x', 'e'];
+    let chars: Vec<char> = lower.chars().collect();
+    let word_at = |at: usize, wanted: &[char]| {
+        chars.get(at..at + wanted.len()) == Some(wanted) && edge(at.checked_sub(1).and_then(|before| chars.get(before)).copied()) && edge(chars.get(at + wanted.len()).copied())
+    };
+    for at in 0..chars.len() {
+        if word_at(at, &OP_EXE) {
+            return true;
+        }
+        if !word_at(at, &OP) {
+            continue;
+        }
+        // what stands before it, past a path and spaces, starts a command
+        let mut before = at;
+        while before > 0 && !matches!(chars[before - 1], ' ' | '\t' | '\n' | '\r' | ';' | '|' | '&' | '(' | '{' | '=' | '"' | '\'') {
+            before -= 1;
+        }
+        let path = &chars[before..at];
+        if !path.is_empty() && !matches!(path.last(), Some('\\' | '/')) {
+            continue;
+        }
+        let mut start = before;
+        while start > 0 && matches!(chars[start - 1], ' ' | '\t' | '"' | '\'') {
+            start -= 1;
+        }
+        // or a word that runs what follows it as a command: the last word
+        // before it, read back from there and not from the start of the text
+        let mut end = start;
+        while end > 0 && chars[end - 1].is_whitespace() {
+            end -= 1;
+        }
+        let mut from = end;
+        while from > 0 && !(chars[from - 1].is_whitespace() || matches!(chars[from - 1], '"' | '\'')) {
+            from -= 1;
+        }
+        let word_before: String = chars[from..end].iter().collect();
+        let runs = ["/c", "/k", "-c", "-command", "-encodedcommand", "start", "start-process", "iex", "invoke-expression", "call", "runas"].contains(&word_before.as_str());
+        let starts = start == 0 || matches!(chars[start - 1], '\n' | '\r' | ';' | '|' | '&' | '(' | '{' | '=') || runs;
+        if !starts {
+            continue;
+        }
+        // and what comes after it is one of the CLI's own words, or nothing
+        let next: String = chars[at + 2..].iter().skip_while(|c| c.is_whitespace()).take_while(|c| !c.is_whitespace()).collect();
+        let next = next.trim_matches(|c| c == '"' || c == '\'' || c == ';' || c == '|' || c == ')');
+        if next.is_empty() || OP_WORDS.contains(&next) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Does this name 1Password itself, as a program to start or a window to switch to?
+fn names_1password(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    let file = lower.rsplit(['\\', '/']).next().unwrap_or(&lower).trim();
+    lower.replace(' ', "").contains("1password") || file == "op" || file == "op.exe" || file == "credentialuibroker.exe"
+}
+
+/// May this call run? Anything unknown is refused.
+pub fn judge(tool: &str, input: &Value, switches: Tools) -> Verdict {
+    if let Some(name) = tool.strip_prefix(OWN) {
+        return match name {
+            "list_logins" => look(),
+            "type_login" => Verdict::Allow { hands: true, own_esc: false },
+            "type_text" => {
+                let text = input.get("text").and_then(Value::as_str).unwrap_or("");
+                match keys::typable(text) {
+                    Ok(()) if asks_1password(text) => Verdict::Deny(NO_OP.into()),
+                    Ok(()) => Verdict::Allow { hands: true, own_esc: false },
+                    Err(why) => Verdict::Deny(why),
+                }
+            }
+            "press_keys" => {
+                let wanted = input.get("keys").and_then(Value::as_str).unwrap_or("");
+                match keys::spell(wanted, times(input)) {
+                    Ok(_) => Verdict::Allow { hands: true, own_esc: presses_stop_key(wanted) },
+                    Err(why) => Verdict::Deny(why),
+                }
+            }
+            "wait" => match wait_of(tool, input) {
+                Some(_) => look(),
+                None => Verdict::Deny("A wait takes from half a second to sixty seconds. Give seconds as a number from 0.5 to 60.".into()),
+            },
+            _ => Verdict::Deny("ClaudeDo has no such tool.".into()),
+        };
+    }
+    if tool == WEB {
+        // it keeps its hands off this PC, so it is no more than a look
+        return if switches.web {
+            look()
+        } else {
+            Verdict::Deny("Searching the web is switched off in ClaudeDo's settings. Only the user can switch it on.".into())
+        };
+    }
+    let Some(name) = tool.strip_prefix(ENGINE) else {
+        return Verdict::Deny("ClaudeDo does not let this tool run.".into());
+    };
+    if !engine_tools(switches).contains(&name) {
+        return Verdict::Deny(match name {
+            // the four with a switch in the settings
+            "PowerShell" | "FileSystem" | "Registry" | "Process" => format!("{name} is switched off in ClaudeDo's settings. Only the user can switch it on."),
+            "ControlStatus" => "ClaudeDo has switched off the engine's take-over layer: there is no control to check, take or release. Carry on with the task. The user's stop is the Esc key.".into(),
+            _ if KEYBOARD.contains(&name) => "Keys are pressed by ClaudeDo itself, not by the engine. Use type_text to type text and press_keys to press a key or a key combination.".into(),
+            "Wait" => "Waiting is done by ClaudeDo itself, not by the engine. Use ClaudeDo's own wait and give it the longest the thing may take: it ends as soon as the screen is ready.".into(),
+            _ => "ClaudeDo does not let this tool run.".into(),
+        });
+    }
+    if name == "Scroll" && input.get("type").and_then(Value::as_str) == Some("horizontal") {
+        // the engine holds Shift for it, and the engine does not press keys here
+        return Verdict::Deny(
+            "To scroll sideways the engine holds the Shift key, and keys are pressed only by ClaudeDo itself. Scroll up or down, drag the scroll bar with Move, or use press_keys with left and right.".into(),
+        );
+    }
+    if matches!(name, "Screenshot" | "Snapshot") && saves_a_file(input) && !switches.files {
+        // Looking at the screen is always allowed; keeping the picture is the
+        // user's switch for files.
+        return Verdict::Deny("Saving a picture of the screen to a file is switched off in ClaudeDo's settings. Look at the screen without save_path.".into());
+    }
+    // The 1Password CLI is ClaudeDo's alone, and only for type_login: Claude
+    // does not reach it with a command, a script or the clipboard.
+    let text_in = |key: &str| input.get(key).and_then(Value::as_str).unwrap_or("");
+    if ["command", "text", "content", "script", "arguments", "args"].iter().any(|key| asks_1password(text_in(key))) {
+        return Verdict::Deny(NO_OP.into());
+    }
+    // Claude puts text on the clipboard, and does not read it (0.4.7). A call
+    // that does not say it puts text on it counts as reading.
+    if name == "Clipboard" {
+        return match input.get("mode").and_then(Value::as_str) {
+            Some("set") => look(),
+            _ => Verdict::Deny(NO_CLIPBOARD.into()),
+        };
+    }
+    // Nor does a command, a script or a program Claude starts read it for
+    // Claude. What Claude types is not looked at for this: in a window it
+    // shows no more than a paste does.
+    if ["command", "script", "content", "arguments", "args"].iter().any(|key| reaches_clipboard(text_in(key))) {
+        return Verdict::Deny(NO_CLIPBOARD_COMMAND.into());
+    }
+    if name == "App" {
+        // Without a mode the engine starts a program, so that is what counts.
+        let mode = input.get("mode").and_then(Value::as_str).unwrap_or("launch");
+        if mode != "resize" && ["name", "executable", "path", "arguments", "args"].iter().any(|key| names_1password(text_in(key))) {
+            return Verdict::Deny(NO_1PASSWORD.into());
+        }
+        return match mode {
+            "switch" => look(),
+            // A Remote Desktop session counts as deaf to Esc for as long as
+            // it fills its screen. Made smaller from the outside it would
+            // stay deaf and no longer look it, so a window is not moved or
+            // resized where the mouse and the keyboard are not let through.
+            "resize" => Verdict::Allow { hands: true, own_esc: false },
+            // Starting by name runs PowerShell behind the scenes and starting
+            // by path runs any program with any arguments: both are the
+            // user's PowerShell switch.
+            _ if switches.powershell => look(),
+            _ => Verdict::Deny(
+                "Starting a program through this tool is switched off in ClaudeDo's settings. Open it the way a person would: press_keys win for the Start menu, type its name with type_text, then press_keys enter."
+                    .into(),
+            ),
+        };
+    }
+    if !HANDS.contains(&name) {
+        return look();
+    }
+    Verdict::Allow { hands: true, own_esc: false }
+}
+
+/// Does this call leave the screen alone? It neither looks at the screen nor
+/// does anything on this PC a user could see or would have to stop: the names
+/// in the vault, a wait, which screens there are, and a search on the web.
+/// Reading the clipboard was one until 0.4.7; now it is refused (`judge`).
+/// Such a call runs while ClaudeDo's window stays where the user has it. For
+/// every other call, and for one this file does not know, the window goes
+/// away first and the screens are marked (engine.rs, `gate`).
+pub fn quiet(tool: &str, _input: &Value) -> bool {
+    if let Some(name) = tool.strip_prefix(OWN) {
+        return matches!(name, "list_logins" | "wait");
+    }
+    if tool == WEB {
+        return true;
+    }
+    match tool.strip_prefix(ENGINE) {
+        Some("DisplayInventory") => true,
+        // putting text on the clipboard changes this PC
+        _ => false,
+    }
+}
+
+/// Is this call a look at the screen: a picture of it, or the list of what
+/// is on it? A look that follows closely on something Claude did is held back
+/// a moment, so the screen has answered before the picture is taken
+/// (engine.rs, `gate`).
+pub fn looks(tool: &str) -> bool {
+    matches!(tool.strip_prefix(ENGINE), Some("Screenshot" | "Snapshot"))
+}
+
+/// How long a call lets ClaudeDo wait at the most, when it is ClaudeDo's own
+/// wait and names a time that may be asked for. A number only: that is what
+/// the tool itself takes (sidecar.mjs).
+pub fn wait_of(tool: &str, input: &Value) -> Option<Duration> {
+    if tool.strip_prefix(OWN) != Some("wait") {
+        return None;
+    }
+    let seconds = input.get("seconds")?.as_f64()?;
+    (SHORTEST_WAIT..=LONGEST_WAIT).contains(&seconds).then(|| Duration::from_secs_f64(seconds))
+}
+
+/// Does this call ask the engine to write its picture of the screen to a
+/// file? Screenshot and Snapshot do that when they are given a save_path.
+fn saves_a_file(input: &Value) -> bool {
+    match input.get("save_path") {
+        None | Some(Value::Null) => false,
+        Some(Value::String(path)) => !path.is_empty(),
+        Some(_) => true,
+    }
+}
+
+/// Is this shortcut the key ClaudeDo listens for as the stop: Esc on its own
+/// or with Shift? Esc with Ctrl or Alt is another key to Windows.
+fn presses_stop_key(shortcut: &str) -> bool {
+    let mut esc = false;
+    for part in shortcut.split('+').map(|part| part.trim().to_ascii_lowercase()) {
+        match part.as_str() {
+            "esc" | "escape" => esc = true,
+            "shift" => {}
+            _ => return false,
+        }
+    }
+    esc
+}
+
+// ---------------------------------------------------------------- how a call reads in a chat
+
+/// One line, at most `most` characters.
+fn short(text: &str, most: usize) -> String {
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.chars().count() > most {
+        format!("{}...", line.chars().take(most.saturating_sub(3)).collect::<String>())
+    } else {
+        line
+    }
+}
+
+fn text_of<'a>(input: &'a Value, key: &str) -> Option<&'a str> {
+    input.get(key).and_then(Value::as_str).filter(|text| !text.is_empty())
+}
+
+pub fn is_true(input: &Value, key: &str) -> bool {
+    match input.get(key) {
+        Some(Value::Bool(yes)) => *yes,
+        Some(Value::String(text)) => text.eq_ignore_ascii_case("true"),
+        _ => false,
+    }
+}
+
+/// One number of a place, as a whole pixel.
+fn pixel(number: &Value) -> Option<i32> {
+    let number = match number {
+        Value::Number(number) => number.as_f64()?,
+        Value::String(text) => text.trim().parse::<f64>().ok()?,
+        _ => return None,
+    };
+    // what is further out than any desktop reaches is not a place
+    (number.is_finite() && number.abs() < 1_000_000.0).then(|| number.round() as i32)
+}
+
+/// The place a call names under `key`, in whole pixels of the desktop:
+/// [512, 300], or the same written out as text, which the engine takes too.
+/// None: the call names no such place.
+pub fn point(input: &Value, key: &str) -> Option<(i32, i32)> {
+    let written;
+    let pair = match input.get(key)? {
+        Value::Array(pair) => pair,
+        Value::String(text) => {
+            written = serde_json::from_str::<Value>(text).ok()?;
+            written.as_array()?
+        }
+        _ => return None,
+    };
+    match pair.as_slice() {
+        [x, y] => Some((pixel(x)?, pixel(y)?)),
+        _ => None,
+    }
+}
+
+/// Where a call points: "512, 300" or "element 14".
+fn place(input: &Value, key: &str) -> Option<String> {
+    match input.get(key) {
+        Some(Value::Array(point)) if point.len() == 2 => Some(format!("{}, {}", point[0], point[1])),
+        Some(Value::String(point)) if !point.is_empty() => Some(short(point.trim_matches(|c| c == '[' || c == ']'), 24)),
+        _ => None,
+    }
+    .or_else(|| if key == "loc" { input.get("label").filter(|label| !label.is_null()).map(|label| format!("element {label}")) } else { None })
+}
+
+/// The whole numbers a call gives under `key`: [1], [0, 0, 800, 600], or the
+/// same written out as text, which the engine takes too.
+fn numbers(input: &Value, key: &str) -> Option<Vec<i64>> {
+    let written;
+    let list = match input.get(key)? {
+        Value::Array(list) => list,
+        Value::String(text) => {
+            written = serde_json::from_str::<Value>(text).ok()?;
+            written.as_array()?
+        }
+        _ => return None,
+    };
+    let numbers: Vec<i64> = list.iter().filter_map(|number| pixel(number).map(i64::from)).collect();
+    (!numbers.is_empty() && numbers.len() == list.len()).then_some(numbers)
+}
+
+/// Which part of the desktop a look is for, when it names one: one screen,
+/// some of the screens, or an area. None: everything.
+fn part(input: &Value) -> Option<String> {
+    if let Some(edges) = numbers(input, "region") {
+        return Some(match edges.as_slice() {
+            [left, top, right, bottom] => format!("a part of the screen, {} by {}", (right - left).max(0), (bottom - top).max(0)),
+            _ => "a part of the screen".into(),
+        });
+    }
+    let screens = numbers(input, "display")?;
+    let names = screens.iter().map(i64::to_string).collect::<Vec<_>>().join(", ");
+    Some(if screens.len() == 1 { format!("screen {names}") } else { format!("screens {names}") })
+}
+
+/// The name and the detail a step gets in the chat. What is typed from the
+/// vault is never part of it: Claude's side does not have it either.
+pub fn describe(tool: &str, input: &Value) -> (String, String) {
+    if let Some(name) = tool.strip_prefix(OWN) {
+        let login = short(text_of(input, "login").unwrap_or("?"), 40);
+        return match name {
+            "type_login" if text_of(input, "field") == Some("user") => ("login".into(), format!("The user name of \"{login}\"")),
+            "type_login" => ("login".into(), format!("The password of \"{login}\", hidden")),
+            "type_text" => {
+                let text = short(text_of(input, "text").unwrap_or("?"), 64);
+                let enter = if is_true(input, "press_enter") { ", then Enter" } else { "" };
+                ("type".into(), format!("{text}{enter}"))
+            }
+            "press_keys" => {
+                let wanted = short(text_of(input, "keys").unwrap_or("?"), 40);
+                match times(input) {
+                    0 | 1 => ("shortcut".into(), wanted),
+                    many => ("shortcut".into(), format!("{wanted}, {many} times")),
+                }
+            }
+            "wait" => match input.get("seconds").and_then(Value::as_f64) {
+                Some(seconds) => ("wait".into(), format!("Up to {seconds} s")),
+                None => ("wait".into(), "?".into()),
+            },
+            _ => ("logins".into(), "The names in the vault".into()),
+        };
+    }
+    if tool == WEB {
+        // what Claude looks up, as it asked it
+        return ("search".into(), short(text_of(input, "query").unwrap_or("?"), 64));
+    }
+    let name = tool.strip_prefix(ENGINE).unwrap_or(tool);
+    let at = place(input, "loc");
+    let detail = match name {
+        "Click" => {
+            let button = text_of(input, "button").filter(|button| *button != "left");
+            let times = match input.get("clicks").and_then(Value::as_u64) {
+                Some(2) => "Double click",
+                Some(3) => "Triple click",
+                Some(0) => "Hover",
+                _ => "Click",
+            };
+            let what = match button {
+                Some(button) => format!("{times}, {button} button"),
+                None => times.to_string(),
+            };
+            match at {
+                Some(at) => format!("{what} at {at}"),
+                None => what,
+            }
+        }
+        "Type" => {
+            let text = short(text_of(input, "text").unwrap_or(""), 64);
+            let enter = if is_true(input, "press_enter") { ", then Enter" } else { "" };
+            if text.is_empty() {
+                format!("Empty the field{enter}")
+            } else {
+                format!("{text}{enter}")
+            }
+        }
+        "Scroll" => {
+            let way = text_of(input, "direction").unwrap_or("down");
+            let times = input.get("wheel_times").and_then(Value::as_u64).unwrap_or(1);
+            format!("{times} {way}")
+        }
+        "Move" => {
+            let verb = if is_true(input, "drag") { "Drag to" } else { "Pointer to" };
+            format!("{verb} {}", at.unwrap_or_else(|| "?".into()))
+        }
+        "Shortcut" => short(text_of(input, "shortcut").unwrap_or("?"), 40),
+        "Wait" => format!("{} s", input.get("duration").map(|d| d.to_string()).unwrap_or_else(|| "?".into())),
+        "WaitFor" => short(&format!("{} {}", text_of(input, "condition").unwrap_or("?"), text_of(input, "text").or(text_of(input, "window_name")).unwrap_or("")), 64),
+        "Screenshot" | "Snapshot" if saves_a_file(input) => format!("Save a picture of the screen to {}", short(text_of(input, "save_path").unwrap_or("a file"), 48)),
+        "Screenshot" => format!("Look at {}", part(input).unwrap_or_else(|| "the screen".into())),
+        "Snapshot" => match part(input) {
+            Some(part) => format!("Read what is on {part}"),
+            None => "Read what is on the screen".into(),
+        },
+        "DisplayInventory" => "Which screens there are".into(),
+        "App" => {
+            let target = short(text_of(input, "name").or(text_of(input, "executable")).unwrap_or("the active window"), 48);
+            match text_of(input, "mode").unwrap_or("launch") {
+                "switch" => format!("Switch to {target}"),
+                "resize" => format!("Resize {target}"),
+                _ => format!("Start {target}"),
+            }
+        }
+        "Clipboard" => match text_of(input, "mode") {
+            Some("set") => "Put text on the clipboard".into(),
+            _ => "Read the clipboard".into(),
+        },
+        "PowerShell" => short(text_of(input, "command").unwrap_or("?"), 64),
+        _ => short(&input.to_string(), 64),
+    };
+    (name.to_ascii_lowercase(), detail)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const OFF: Tools = Tools::NONE;
+    const ALL: Tools = Tools { powershell: true, files: true, system: true, web: true };
+
+    fn denied(verdict: Verdict) -> bool {
+        matches!(verdict, Verdict::Deny(_))
+    }
+
+    #[test]
+    fn the_switches_decide_what_the_engine_loads() {
+        let base = engine_tools(OFF);
+        assert!(base.contains(&"Click") && base.contains(&"Screenshot"));
+        for tool in ["PowerShell", "FileSystem", "Registry", "Process", "Scrape", "Notification", "ControlStatus"] {
+            assert!(!base.contains(&tool), "{tool} must be off");
+        }
+        let all = engine_tools(ALL);
+        for tool in ["PowerShell", "FileSystem", "Registry", "Process"] {
+            assert!(all.contains(&tool));
+        }
+        assert!(!all.contains(&"Scrape") && !all.contains(&"Notification"));
+        // nine from the engine whatever the switches say, and four more with all of them on
+        assert_eq!((base.len(), all.len()), (9, 13));
+        // ClaudeDo's own five on top of those, and with everything on the web search
+        assert_eq!((allowed(OFF).len(), allowed(ALL).len()), (14, 19));
+        assert!(allowed(OFF).contains(&"mcp__windows__Click".to_string()));
+        assert!(allowed(OFF).contains(&"mcp__claudedo__type_login".to_string()));
+        assert!(!allowed(OFF).contains(&"mcp__windows__PowerShell".to_string()));
+    }
+
+    #[test]
+    fn the_engine_never_gets_the_keyboard() {
+        for switches in [OFF, ALL] {
+            for tool in KEYBOARD {
+                assert!(!engine_tools(switches).contains(&tool), "{tool} must not be asked of the engine");
+                assert!(!allowed(switches).contains(&format!("mcp__windows__{tool}")));
+                let Verdict::Deny(why) = judge(&format!("mcp__windows__{tool}"), &json!({ "text": "x", "shortcut": "ctrl+c" }), switches) else {
+                    panic!("{tool} must be refused");
+                };
+                assert!(why.contains("type_text") && why.contains("press_keys"));
+            }
+            assert!(allowed(switches).contains(&"mcp__claudedo__type_text".to_string()));
+            assert!(allowed(switches).contains(&"mcp__claudedo__press_keys".to_string()));
+        }
+        // sideways the engine would hold Shift
+        assert!(denied(judge("mcp__windows__Scroll", &json!({ "type": "horizontal", "direction": "left" }), ALL)));
+        assert_eq!(judge("mcp__windows__Scroll", &json!({ "type": "vertical", "direction": "down" }), OFF), Verdict::Allow { hands: true, own_esc: false });
+        assert_eq!(judge("mcp__windows__Scroll", &json!({ "direction": "up", "wheel_times": 3 }), OFF), Verdict::Allow { hands: true, own_esc: false });
+    }
+
+    #[test]
+    fn only_what_can_be_pressed_is_let_through() {
+        let hands = Verdict::Allow { hands: true, own_esc: false };
+        assert_eq!(judge("mcp__claudedo__type_text", &json!({ "text": "uptime", "press_enter": true }), OFF), hands);
+        assert_eq!(judge("mcp__claudedo__press_keys", &json!({ "keys": "ctrl+c" }), OFF), hands);
+        assert_eq!(judge("mcp__claudedo__press_keys", &json!({ "keys": "down", "times": 5 }), OFF), hands);
+        assert_eq!(judge("mcp__claudedo__press_keys", &json!({ "keys": "win" }), OFF), hands);
+        assert!(denied(judge("mcp__claudedo__type_text", &json!({}), OFF)));
+        assert!(denied(judge("mcp__claudedo__type_text", &json!({ "text": "" }), OFF)));
+        assert!(denied(judge("mcp__claudedo__type_text", &json!({ "text": "esc\u{1b}" }), OFF)));
+        assert!(denied(judge("mcp__claudedo__press_keys", &json!({}), OFF)));
+        assert!(denied(judge("mcp__claudedo__press_keys", &json!({ "keys": "win+r" }), OFF)));
+        assert!(denied(judge("mcp__claudedo__press_keys", &json!({ "keys": "enter", "times": 0 }), OFF)));
+        assert!(denied(judge("mcp__claudedo__press_keys", &json!({ "keys": "enter", "times": 51 }), OFF)));
+        assert!(denied(judge("mcp__claudedo__press_keys", &json!({ "keys": "enter", "times": "many" }), OFF)));
+    }
+
+    #[test]
+    fn waiting_is_claudedos_own() {
+        for switches in [OFF, ALL] {
+            // the engine is not asked for its Wait, and a call to it is sent to ClaudeDo's own
+            assert!(!engine_tools(switches).contains(&"Wait"));
+            assert!(!allowed(switches).contains(&"mcp__windows__Wait".to_string()));
+            assert!(allowed(switches).contains(&"mcp__claudedo__wait".to_string()));
+            let Verdict::Deny(why) = judge("mcp__windows__Wait", &json!({ "duration": 2 }), switches) else {
+                panic!("the engine's Wait must be refused");
+            };
+            assert!(why.contains("ClaudeDo's own wait") && !why.contains("switch"));
+            // WaitFor stays the engine's: it waits for a window or a text, not for a time
+            assert!(engine_tools(switches).contains(&"WaitFor"));
+            // a wait keeps its hands off, whatever is switched on
+            for seconds in [json!(0.5), json!(2), json!(7.5), json!(60)] {
+                assert_eq!(judge("mcp__claudedo__wait", &json!({ "seconds": seconds }), switches), look(), "{seconds}");
+            }
+            // and one that cannot be used is refused before anything waits
+            for input in [json!({}), json!({ "seconds": 0 }), json!({ "seconds": 0.4 }), json!({ "seconds": 61 }), json!({ "seconds": -3 }), json!({ "seconds": "5" }), json!({ "seconds": null }), json!({ "duration": 5 })] {
+                let Verdict::Deny(why) = judge("mcp__claudedo__wait", &input, switches) else {
+                    panic!("{input} must be refused");
+                };
+                assert!(why.contains("0.5 to 60"), "{input}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_engines_take_over_tool_is_kept_from_claude() {
+        // the engine loads ControlStatus whatever it is asked for
+        assert_eq!(hidden(), vec!["mcp__windows__ControlStatus".to_string()]);
+        for switches in [OFF, ALL] {
+            assert!(!engine_tools(switches).contains(&"ControlStatus"));
+            assert!(!allowed(switches).iter().any(|name| hidden().contains(name)));
+            let Verdict::Deny(why) = judge("mcp__windows__ControlStatus", &json!({ "release": true }), switches) else {
+                panic!("ControlStatus must be refused");
+            };
+            assert!(why.contains("Esc key") && !why.contains("switch it on"));
+        }
+    }
+
+    #[test]
+    fn a_refusal_names_a_switch_only_where_there_is_one() {
+        let why = |tool: &str| match judge(tool, &json!({}), OFF) {
+            Verdict::Deny(why) => why,
+            other => panic!("{tool} must be refused, got {other:?}"),
+        };
+        assert!(why("mcp__windows__PowerShell").contains("Only the user can switch it on"));
+        assert!(why("mcp__windows__Registry").contains("Only the user can switch it on"));
+        assert!(!why("mcp__windows__Scrape").contains("switch"));
+        assert!(!why("mcp__windows__Notification").contains("switch"));
+    }
+
+    #[test]
+    fn unknown_tools_are_refused() {
+        assert!(denied(judge("Bash", &json!({}), ALL)));
+        assert!(denied(judge("mcp__other__Click", &json!({}), ALL)));
+        assert!(denied(judge("mcp__windows__Scrape", &json!({}), ALL)));
+        assert!(denied(judge("mcp__claudedo__read_login", &json!({}), ALL)));
+        assert!(denied(judge("", &json!({}), ALL)));
+    }
+
+    #[test]
+    fn the_web_search_is_the_users_switch() {
+        let web_only = Tools { web: true, ..Tools::NONE };
+        // off: Claude's side is not asked to load it, it is not among what may run, and a call is refused
+        assert!(claude_code_tools(OFF).is_empty());
+        assert!(!allowed(OFF).contains(&"WebSearch".to_string()));
+        let Verdict::Deny(why) = judge("WebSearch", &json!({ "query": "what does error 0x80070005 mean" }), OFF) else {
+            panic!("a search must be refused while the switch is off");
+        };
+        assert!(why.contains("Only the user can switch it on"));
+        // the other switches do not bring it along
+        assert!(claude_code_tools(Tools { web: false, ..ALL }).is_empty());
+        assert!(denied(judge("WebSearch", &json!({ "query": "x" }), Tools { web: false, ..ALL })));
+        // on: that one tool of Claude Code's own, and no other
+        for switches in [web_only, ALL] {
+            assert_eq!(claude_code_tools(switches), vec!["WebSearch"]);
+            assert!(allowed(switches).contains(&"WebSearch".to_string()));
+            assert_eq!(judge("WebSearch", &json!({ "query": "x" }), switches), look());
+            assert_eq!(judge("WebSearch", &json!({ "query": "x", "allowed_domains": ["learn.microsoft.com"] }), switches), look());
+            // the engine is never asked for it, and the engine's own way onto the web stays out
+            assert!(!engine_tools(switches).contains(&"WebSearch") && !engine_tools(switches).contains(&"Scrape"));
+            for other in ["WebFetch", "Bash", "Read", "Write", "Edit", "Agent", "mcp__windows__WebSearch", "mcp__claudedo__WebSearch", "websearch", "WebSearch "] {
+                assert!(denied(judge(other, &json!({ "query": "x", "url": "https://example.com", "prompt": "x" }), switches)), "{other:?}");
+                assert!(!allowed(switches).contains(&other.to_string()), "{other:?}");
+                assert!(!quiet(other, &json!({ "query": "x" })), "{other:?}");
+            }
+        }
+        // it leaves the screen alone: ClaudeDo's window stays, and it is no look and no wait
+        assert!(quiet("WebSearch", &json!({ "query": "x" })));
+        assert!(!looks("WebSearch"));
+        assert_eq!(wait_of("WebSearch", &json!({ "seconds": 2 })), None);
+        // in a chat it reads as what was looked up
+        assert_eq!(describe("WebSearch", &json!({ "query": "what does  error 0x80070005\nmean" })), ("search".into(), "what does error 0x80070005 mean".into()));
+        assert_eq!(describe("WebSearch", &json!({ "query": "a".repeat(200) })).1.chars().count(), 64);
+        assert_eq!(describe("WebSearch", &json!({})), ("search".into(), "?".into()));
+    }
+
+    #[test]
+    fn switched_off_tools_are_refused() {
+        assert!(denied(judge("mcp__windows__PowerShell", &json!({ "command": "dir" }), OFF)));
+        assert!(denied(judge("mcp__windows__FileSystem", &json!({}), OFF)));
+        assert!(denied(judge("mcp__windows__Registry", &json!({}), OFF)));
+        assert!(denied(judge("mcp__windows__Process", &json!({}), OFF)));
+        assert_eq!(judge("mcp__windows__PowerShell", &json!({ "command": "dir" }), ALL), look());
+    }
+
+    #[test]
+    fn starting_programs_needs_the_powershell_switch() {
+        assert!(denied(judge("mcp__windows__App", &json!({ "name": "notepad" }), OFF)));
+        assert!(denied(judge("mcp__windows__App", &json!({ "mode": "launch", "name": "notepad" }), OFF)));
+        assert!(denied(judge("mcp__windows__App", &json!({ "mode": "launch_executable", "executable": "C:\\x.exe" }), OFF)));
+        assert!(denied(judge("mcp__windows__App", &json!({ "mode": "something new" }), OFF)));
+        assert_eq!(judge("mcp__windows__App", &json!({ "mode": "switch", "name": "notepad" }), OFF), look());
+        assert_eq!(judge("mcp__windows__App", &json!({ "name": "notepad" }), ALL), look());
+    }
+
+    #[test]
+    fn resizing_a_window_waits_for_the_esc_key_like_the_mouse_does() {
+        // a full-screen Remote Desktop made smaller from the outside would no longer look deaf to Esc
+        for switches in [OFF, ALL] {
+            assert_eq!(judge("mcp__windows__App", &json!({ "mode": "resize" }), switches), Verdict::Allow { hands: true, own_esc: false });
+            assert_eq!(judge("mcp__windows__App", &json!({ "mode": "resize", "name": "vortex", "window_size": [1200, 800] }), switches), Verdict::Allow { hands: true, own_esc: false });
+        }
+    }
+
+    #[test]
+    fn claude_does_not_reach_the_1password_cli_itself() {
+        for asked in [
+            "op read op://Infra/vcenter/password",
+            "op item list",
+            "OP ITEM GET vcenter --reveal",
+            "  op whoami",
+            "op",
+            "$p = op read x",
+            "Get-Date; op vault list",
+            "echo x | op inject",
+            "& 'C:\\Users\\me\\AppData\\Local\\Microsoft\\WinGet\\Packages\\x\\op' account list",
+            "C:\\tools\\op.exe item list",
+            "\"op.exe\" --version",
+            "cmd /c \"op read x\"",
+            "type it:\nop signin",
+            "op://x/y/z",
+        ] {
+            assert!(asks_1password(asked), "{asked}");
+            assert_eq!(judge("mcp__claudedo__type_text", &json!({ "text": asked }), OFF), Verdict::Deny(NO_OP.into()), "{asked}");
+        }
+        for fine in ["klik op account", "Zet de printer op item 4", "stop", "desktop.exe", "shop.exe item", "op-ed read", "loop read", "Get-Item op", "operator read", "top item"] {
+            assert!(!asks_1password(fine), "{fine}");
+        }
+        // nor through PowerShell, a file or the clipboard
+        assert!(denied(judge("mcp__windows__PowerShell", &json!({ "command": "op read op://a/b/c" }), ALL)));
+        assert!(denied(judge("mcp__windows__FileSystem", &json!({ "mode": "write", "path": "C:\\x.ps1", "content": "op item list" }), ALL)));
+        assert!(denied(judge("mcp__windows__Clipboard", &json!({ "mode": "set", "text": "op read x" }), OFF)));
+        assert_eq!(judge("mcp__windows__PowerShell", &json!({ "command": "Get-Date" }), ALL), look());
+        // and 1Password itself is not started or brought to the front by Claude
+        for name in ["1Password", "1password.exe", "C:\\Program Files\\1Password CLI\\op.exe", "op", "1 Password"] {
+            assert_eq!(judge("mcp__windows__App", &json!({ "mode": "switch", "name": name }), ALL), Verdict::Deny(NO_1PASSWORD.into()), "{name}");
+            assert_eq!(judge("mcp__windows__App", &json!({ "name": name }), ALL), Verdict::Deny(NO_1PASSWORD.into()), "{name}");
+        }
+        assert_eq!(judge("mcp__windows__App", &json!({ "mode": "switch", "name": "Remote Desktop" }), OFF), look());
+    }
+
+    #[test]
+    fn claude_puts_text_on_the_clipboard_and_does_not_read_it() {
+        for switches in [OFF, ALL] {
+            // reading, and a call that does not say it puts text on it
+            for input in [json!({ "mode": "get" }), json!({}), json!({ "mode": "GET" }), json!({ "mode": 1 }), json!({ "mode": "read" })] {
+                assert_eq!(judge("mcp__windows__Clipboard", &input, switches), Verdict::Deny(NO_CLIPBOARD.into()), "{input}");
+            }
+            // putting text on it stays, whatever the text says
+            assert_eq!(judge("mcp__windows__Clipboard", &json!({ "mode": "set", "text": "https://example.com" }), switches), look());
+            assert_eq!(judge("mcp__windows__Clipboard", &json!({ "mode": "set", "text": "the clipboard" }), switches), look());
+            // and so does pasting, which is a key press
+            for paste in ["ctrl+v", "shift+insert"] {
+                assert_eq!(judge("mcp__claudedo__press_keys", &json!({ "keys": paste }), switches), Verdict::Allow { hands: true, own_esc: false }, "{paste}");
+            }
+            // typing the word is typing
+            assert_eq!(judge("mcp__claudedo__type_text", &json!({ "text": "Copy it to the clipboard" }), switches), Verdict::Allow { hands: true, own_esc: false });
+        }
+        // a command, a script or a program started does not read it for Claude
+        for asked in [
+            "Get-Clipboard",
+            "get-clipboard -Raw",
+            "$x = gcb; $x",
+            "(gcb)",
+            "gcb",
+            "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Clipboard]::GetText()",
+            "[Windows.ApplicationModel.DataTransfer.Clipboard]::GetContent()",
+            "Set-Clipboard x",
+        ] {
+            assert!(reaches_clipboard(asked), "{asked}");
+            assert_eq!(judge("mcp__windows__PowerShell", &json!({ "command": asked }), ALL), Verdict::Deny(NO_CLIPBOARD_COMMAND.into()), "{asked}");
+        }
+        assert_eq!(judge("mcp__windows__FileSystem", &json!({ "mode": "write", "path": "C:\\x.ps1", "content": "gcb | Out-File y" }), ALL), Verdict::Deny(NO_CLIPBOARD_COMMAND.into()));
+        assert_eq!(judge("mcp__windows__App", &json!({ "name": "powershell", "arguments": "-c gcb" }), ALL), Verdict::Deny(NO_CLIPBOARD_COMMAND.into()));
+        for fine in ["Get-Date", "Get-ChildItem C:\\gcbackup", "Get-Content .\\gcb.txt", "gcb-report", "clip board"] {
+            assert!(!reaches_clipboard(fine), "{fine}");
+        }
+        assert_eq!(judge("mcp__windows__PowerShell", &json!({ "command": "Get-ChildItem C:\\gcbackup" }), ALL), look());
+        // the step still reads as what Claude asked for
+        assert_eq!(describe("mcp__windows__Clipboard", &json!({ "mode": "get" })).1, "Read the clipboard");
+        assert_eq!(describe("mcp__windows__Clipboard", &json!({ "mode": "set", "text": "x" })).1, "Put text on the clipboard");
+    }
+
+    #[test]
+    fn a_picture_of_the_screen_stays_out_of_files() {
+        const FILES: Tools = Tools { powershell: false, files: true, system: false, web: false };
+        assert!(denied(judge("mcp__windows__Screenshot", &json!({ "save_path": "C:\\shots\\now.png" }), OFF)));
+        assert!(denied(judge("mcp__windows__Snapshot", &json!({ "use_vision": true, "save_path": "C:\\shots\\" }), OFF)));
+        assert!(denied(judge("mcp__windows__Screenshot", &json!({ "save_path": 7 }), OFF)));
+        // looking itself is never refused
+        assert_eq!(judge("mcp__windows__Screenshot", &json!({}), OFF), look());
+        assert_eq!(judge("mcp__windows__Screenshot", &json!({ "save_path": "" }), OFF), look());
+        assert_eq!(judge("mcp__windows__Snapshot", &json!({ "save_path": null }), OFF), look());
+        // with the switch for files on it is the user's own choice
+        assert_eq!(judge("mcp__windows__Screenshot", &json!({ "save_path": "C:\\shots\\now.png" }), FILES), look());
+        assert_eq!(describe("mcp__windows__Screenshot", &json!({ "save_path": "C:\\shots\\now.png" })).1, "Save a picture of the screen to C:\\shots\\now.png");
+        assert_eq!(describe("mcp__windows__Snapshot", &json!({})).1, "Read what is on the screen");
+    }
+
+    #[test]
+    fn mouse_and_keyboard_are_marked() {
+        assert_eq!(judge("mcp__windows__Click", &json!({ "loc": [1, 2] }), OFF), Verdict::Allow { hands: true, own_esc: false });
+        assert_eq!(judge("mcp__claudedo__type_text", &json!({ "text": "escape" }), OFF), Verdict::Allow { hands: true, own_esc: false });
+        assert_eq!(judge("mcp__claudedo__type_login", &json!({ "login": "lab" }), OFF), Verdict::Allow { hands: true, own_esc: false });
+        assert_eq!(judge("mcp__windows__Screenshot", &json!({}), OFF), look());
+        assert_eq!(judge("mcp__claudedo__list_logins", &json!({}), OFF), look());
+    }
+
+    #[test]
+    fn only_what_leaves_the_screen_alone_is_quiet() {
+        assert!(quiet("mcp__claudedo__list_logins", &json!({})));
+        assert!(quiet("mcp__claudedo__wait", &json!({ "seconds": 2 })));
+        assert!(quiet("mcp__windows__DisplayInventory", &json!({})));
+        // putting text on the clipboard changes this PC, and reading it is refused since 0.4.7
+        assert!(!quiet("mcp__windows__Clipboard", &json!({ "mode": "set", "text": "x" })));
+        assert!(!quiet("mcp__windows__Clipboard", &json!({ "mode": "get" })));
+        assert!(!quiet("mcp__windows__Clipboard", &json!({})));
+        // looking at the screen, and everything that does something on this PC
+        for tool in ["Screenshot", "Snapshot", "Wait", "WaitFor", "Click", "Scroll", "Move", "App", "PowerShell", "FileSystem", "Registry", "Process", "Type", "Shortcut"] {
+            assert!(!quiet(&format!("mcp__windows__{tool}"), &json!({ "mode": "get" })), "{tool}");
+        }
+        for tool in ["type_login", "type_text", "press_keys", "read_login"] {
+            assert!(!quiet(&format!("mcp__claudedo__{tool}"), &json!({})), "{tool}");
+        }
+        // what is unknown is never quiet
+        for tool in ["Bash", "mcp__other__wait", "wait", "Wait", "list_logins", ""] {
+            assert!(!quiet(tool, &json!({ "mode": "get" })), "{tool:?}");
+        }
+    }
+
+    #[test]
+    fn a_quiet_call_never_uses_the_mouse_or_the_keyboard() {
+        // a quiet call is not held up for the Esc key, so it must be one that keeps its hands off
+        let calls = [
+            ("mcp__claudedo__list_logins", json!({})),
+            ("mcp__claudedo__wait", json!({ "seconds": 1 })),
+            ("mcp__windows__DisplayInventory", json!({})),
+        ];
+        for (tool, input) in calls {
+            assert!(quiet(tool, &input), "{tool}");
+            for switches in [OFF, ALL] {
+                assert_eq!(judge(tool, &input, switches), look(), "{tool}");
+            }
+        }
+    }
+
+    #[test]
+    fn claudes_own_esc_is_recognised() {
+        let esc = |keys: &str| judge("mcp__claudedo__press_keys", &json!({ "keys": keys }), OFF) == Verdict::Allow { hands: true, own_esc: true };
+        assert!(esc("esc"));
+        assert!(esc("Escape"));
+        assert!(esc(" shift + ESC "));
+        assert!(!esc("ctrl+shift+esc"));
+        assert!(!esc("alt+esc"));
+        assert!(!esc("ctrl+c"));
+        assert!(!esc("shift"));
+        assert!(!esc(""));
+    }
+
+    #[test]
+    fn steps_read_like_sentences() {
+        assert_eq!(describe("mcp__windows__Click", &json!({ "loc": [512, 300] })), ("click".into(), "Click at 512, 300".into()));
+        assert_eq!(describe("mcp__windows__Click", &json!({ "label": 14, "button": "right", "clicks": 2 })), ("click".into(), "Double click, right button at element 14".into()));
+        assert_eq!(describe("mcp__windows__Type", &json!({ "text": "uptime", "press_enter": true })), ("type".into(), "uptime, then Enter".into()));
+        assert_eq!(describe("mcp__windows__Shortcut", &json!({ "shortcut": "ctrl+c" })), ("shortcut".into(), "ctrl+c".into()));
+        assert_eq!(describe("mcp__windows__App", &json!({ "mode": "switch", "name": "Remote Desktop" })), ("app".into(), "Switch to Remote Desktop".into()));
+        assert_eq!(describe("mcp__windows__Screenshot", &json!({})), ("screenshot".into(), "Look at the screen".into()));
+        let long = describe("mcp__windows__Type", &json!({ "text": "a".repeat(200) }));
+        assert_eq!(long.1.chars().count(), 64);
+        // ClaudeDo's own keyboard reads the same in a chat as the engine's did
+        assert_eq!(describe("mcp__claudedo__type_text", &json!({ "text": "uptime", "press_enter": true })), ("type".into(), "uptime, then Enter".into()));
+        assert_eq!(describe("mcp__claudedo__type_text", &json!({ "text": "a".repeat(200) })).1.chars().count(), 64);
+        assert_eq!(describe("mcp__claudedo__press_keys", &json!({ "keys": "ctrl+c" })), ("shortcut".into(), "ctrl+c".into()));
+        assert_eq!(describe("mcp__claudedo__press_keys", &json!({ "keys": "down", "times": 5 })), ("shortcut".into(), "down, 5 times".into()));
+        // a wait names the longest it may take
+        assert_eq!(describe("mcp__claudedo__wait", &json!({ "seconds": 5 })), ("wait".into(), "Up to 5 s".into()));
+        assert_eq!(describe("mcp__claudedo__wait", &json!({ "seconds": 2.5 })), ("wait".into(), "Up to 2.5 s".into()));
+        assert_eq!(describe("mcp__claudedo__wait", &json!({ "seconds": 30.0 })), ("wait".into(), "Up to 30 s".into()));
+        assert_eq!(describe("mcp__claudedo__wait", &json!({})), ("wait".into(), "?".into()));
+    }
+
+    #[test]
+    fn a_look_says_which_part_of_the_desktop_it_is_for() {
+        let look = |input: Value| describe("mcp__windows__Screenshot", &input).1;
+        assert_eq!(look(json!({ "display": [1] })), "Look at screen 1");
+        assert_eq!(look(json!({ "display": "[0, 2]" })), "Look at screens 0, 2");
+        assert_eq!(look(json!({ "region": [100, 200, 900, 500] })), "Look at a part of the screen, 800 by 300");
+        // an area counts before a screen, as it does for the engine
+        assert_eq!(look(json!({ "display": [1], "region": "[0, 0, 640, 480]" })), "Look at a part of the screen, 640 by 480");
+        // what names no part is the whole screen
+        for input in [json!({ "display": null }), json!({ "display": [] }), json!({ "display": "all" }), json!({ "region": null })] {
+            assert_eq!(look(input.clone()), "Look at the screen", "{input}");
+        }
+        assert_eq!(describe("mcp__windows__Snapshot", &json!({ "display": [0] })).1, "Read what is on screen 0");
+    }
+
+    #[test]
+    fn a_look_and_a_wait_are_known_for_what_they_are() {
+        assert!(looks("mcp__windows__Screenshot") && looks("mcp__windows__Snapshot"));
+        for tool in ["mcp__windows__Click", "mcp__claudedo__wait", "mcp__windows__DisplayInventory", "mcp__claudedo__type_text", "Screenshot", ""] {
+            assert!(!looks(tool), "{tool:?}");
+        }
+        // a look is never quiet: the window goes away before it
+        assert!(!quiet("mcp__windows__Screenshot", &json!({})) && !quiet("mcp__windows__Snapshot", &json!({})));
+        assert_eq!(wait_of("mcp__claudedo__wait", &json!({ "seconds": 2 })), Some(Duration::from_secs(2)));
+        assert_eq!(wait_of("mcp__claudedo__wait", &json!({ "seconds": 1.5 })), Some(Duration::from_millis(1500)));
+        assert_eq!(wait_of("mcp__claudedo__wait", &json!({ "seconds": 0.5 })), Some(Duration::from_millis(500)));
+        assert_eq!(wait_of("mcp__claudedo__wait", &json!({ "seconds": 60 })), Some(Duration::from_secs(60)));
+        // a wait that is too short or too long is none, and so is one that names no time
+        for input in [json!({}), json!({ "seconds": 0 }), json!({ "seconds": 0.49 }), json!({ "seconds": 60.5 }), json!({ "seconds": 1e9 }), json!({ "seconds": -4 }), json!({ "seconds": "3" }), json!({ "seconds": null })] {
+            assert_eq!(wait_of("mcp__claudedo__wait", &input), None, "{input}");
+        }
+        // only ClaudeDo's own wait is one
+        assert_eq!(wait_of("mcp__windows__Wait", &json!({ "seconds": 2, "duration": 2 })), None);
+        assert_eq!(wait_of("mcp__windows__WaitFor", &json!({ "seconds": 2 })), None);
+        assert_eq!(wait_of("mcp__claudedo__type_text", &json!({ "seconds": 2 })), None);
+    }
+
+    #[test]
+    fn a_place_is_read_the_ways_the_engine_takes_it() {
+        assert_eq!(point(&json!({ "loc": [512, 300] }), "loc"), Some((512, 300)));
+        assert_eq!(point(&json!({ "loc": "[512, 300]" }), "loc"), Some((512, 300)));
+        assert_eq!(point(&json!({ "loc": ["512", " 300 "] }), "loc"), Some((512, 300)));
+        assert_eq!(point(&json!({ "loc": [-1920, 12.6] }), "loc"), Some((-1920, 13)));
+        assert_eq!(point(&json!({ "from_loc": [1, 2], "loc": [3, 4] }), "from_loc"), Some((1, 2)));
+        // no place, half a place, too much of a place
+        for input in [json!({}), json!({ "loc": null }), json!({ "loc": [5] }), json!({ "loc": [1, 2, 3] }), json!({ "loc": "here" }), json!({ "loc": [true, 2] }), json!({ "loc": 7 })] {
+            assert_eq!(point(&input, "loc"), None, "{input}");
+        }
+        assert_eq!(point(&json!({ "loc": [1e12, 5] }), "loc"), None);
+    }
+
+    #[test]
+    fn a_password_never_shows_in_a_step() {
+        let (name, detail) = describe("mcp__claudedo__type_login", &json!({ "login": "lab login", "field": "password" }));
+        assert_eq!(name, "login");
+        assert_eq!(detail, "The password of \"lab login\", hidden");
+        let (_, user) = describe("mcp__claudedo__type_login", &json!({ "login": "lab login", "field": "user" }));
+        assert_eq!(user, "The user name of \"lab login\"");
+    }
+}

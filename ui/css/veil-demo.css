@@ -1,0 +1,24 @@
+/* A made-up desktop behind the veil, for looking at it in a browser. Only
+   veil-demo.js asks for this file; ClaudeDo itself never does. */
+
+.desk { position: fixed; inset: 0; z-index: -1; }
+.desk--dark { background: #1b1d22; }
+.desk--light { background: #dfe3ea; }
+
+.desk__window {
+  position: absolute;
+  inset: 0 0 48px;
+  background: #ffffff;
+  color: #1f2328;
+  font: 400 13px / 18px "Segoe UI", system-ui, sans-serif;
+}
+
+.desk--dark .desk__window { background: #0f1115; color: #c9d1d9; }
+
+.desk__bar { padding: 9px 16px; border-bottom: 1px solid rgb(127 127 127 / 0.3); white-space: pre; }
+
+.desk__text { display: grid; gap: 14px; padding: 28px 16px; }
+.desk__text span { height: 10px; border-radius: 5px; background: currentColor; opacity: 0.16; }
+.desk__text span:nth-child(3n + 1) { width: 72%; }
+.desk__text span:nth-child(3n + 2) { width: 88%; }
+.desk__text span:nth-child(3n) { width: 54%; }
