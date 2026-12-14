@@ -1,15 +1,6 @@
-```text
- ▄█▄     █▄       ▄▄       █▄  █▄  ▄▄      ▄▄▄▄▄       ▄▄       ▄▄▄
-▓▄▀██▄   ▓█▌      ▀██▄     ▓█▌ ▓█▌ ▀██▄    ▄▀▀▀█▌      ▀██▄    ▓█▀██▄
-▓█▌ ▀█▌  ▓█▌      ▓▄▀██▄   ▓█▌ ▓█▌ ▓▄▀██▄  ▓█▌         ▓▄▀██▄  ▓█▌ ▀██▌
-▓█▌      ▓█▌      ▓█▌ ▀██▌ ▓█▌ ▓█▌ ▓█▌ ▓█▌ ▓███▌       ▓█▌ ▓█▌ ▓█▌  ▓█▌
-▓█▌      ▓█▌      ▓██████▌ ▓█▌ ▓█▌ ▓█▌ ▓█▌ ▓█▌         ▓█▌ ▓█▌ ▓█▌  ▓█▌
-▓█▄  ██▌ ▓█▄  ██▌ ▓█▌  ▓█▌ ██▌ ██▌ ██▌▄██▌ ██▌         ██▌▄██▌ ▓█▄ ▄██▌
- ▀███▀    ▀███▀   ▓█▌  ▓█▌ █▀▄██▀  ▓███▀   ▀████▌      ▓███▀    ▀███▀
-                   ▀    ▀
-```
-
 <div align="center">
+
+<img src="assets/title.svg" alt="ClaudeDo" width="664">
 
 ### Hand Claude the keyboard and mouse of your PC, one task at a time.
 
@@ -59,7 +50,7 @@ ClaudeDo is a small window for Windows that waits on top, out of the taskbar, un
 |:--|:--|
 | **One&nbsp;task&nbsp;at&nbsp;a&nbsp;time** | Each task runs in a process of its own. <kbd>Esc</kbd> ends it, and everything it started, at once. |
 | **Talk&nbsp;instead&nbsp;of&nbsp;type** | <kbd>End</kbd> starts and stops the microphone. Speech becomes text on the PC itself with whisper.cpp, and the text appears while you talk. The sound never leaves the PC and is never saved. |
-| **A&nbsp;vault&nbsp;for&nbsp;logins** | Logins are sealed with Windows DPAPI and, if you set one, a vault password. Claude only ever gets their names. When Claude needs one, ClaudeDo types it itself: the user name and password never reach Claude, a chat or the log. |
+| **A&nbsp;vault&nbsp;for&nbsp;logins** | Logins are sealed with Windows DPAPI and, if you set one, a vault password. Claude only ever gets their names. When Claude needs one, ClaudeDo types it itself: the user name and password never reach Claude, Anthropic, a chat or the log. |
 | **1Password** | Linked once, ClaudeDo asks the 1Password CLI for one field at the moment it types it, and keeps nothing. |
 | **Rules&nbsp;of&nbsp;your&nbsp;own** | Standing instructions for Claude, a choice of model and effort, and switches for PowerShell, files, system tools and web search. |
 | **Made&nbsp;to&nbsp;be&nbsp;looked&nbsp;at** | Six colour themes and seven moving ASCII backgrounds, under a title set in a TheDraw font from the DOS art scene. |
@@ -126,6 +117,9 @@ Every step Claude asks for is weighed by `claudedo.exe` before it runs: what the
 </div>
 
 ## Safety
+
+> [!TIP]
+> **Anthropic never gets your passwords.** Claude only ever sees the names of your logins. When it needs one, ClaudeDo itself takes the user name and password from the vault or from 1Password and types them, past Claude: they are never sent to Claude or Anthropic, and never written into a chat or the log. The one way a password could still reach Anthropic is on a screenshot, if it is typed into a field that shows its text instead of dots (see "Typed passwords" below).
 
 > [!WARNING]
 > **Screenshots go to Anthropic.** Whatever is on the screen while Claude works is in them: open documents, chats, tickets, other people's data.
@@ -227,6 +221,7 @@ The last one serves the window with made-up data at `http://localhost:4320`, so 
 
 ```text
 claudedo
+├── assets                the title at the top of this page (tools\make-title.mjs)
 ├── engine
 │   ├── sidecar.mjs       the link to Claude Code, one process per task
 │   └── keys.ps1          the only way ClaudeDo presses keys
