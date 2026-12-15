@@ -22,6 +22,9 @@ fn main() {
     // Tauri build script links, and the recogniser, which is built below.
     let within = runtime_within();
     voice(within);
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        mac_helper();
+    }
     let windows = tauri_build::WindowsAttributes::new().static_vc_runtime(within);
     if let Err(error) = tauri_build::try_build(tauri_build::Attributes::new().windows_attributes(windows)) {
         println!("{error:#}");
@@ -120,16 +123,30 @@ fn voice(within: bool) {
     // would bring a second, debug C runtime into the program.
     // Built from the folder above it (vendor/CMakeLists.txt): then whisper.cpp
     // writes nothing into its own source folder.
-    let built = cmake::Config::new("vendor")
+    let msvc = env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
+    let mut config = cmake::Config::new("vendor");
+    config
         .profile("Release")
         // only the recogniser itself: not `parakeet`, the other one in there
-        .build_target("whisper")
-        .define("CMAKE_POLICY_DEFAULT_CMP0091", "NEW")
-        .define("CMAKE_MSVC_RUNTIME_LIBRARY", runtime)
-        .define("CMAKE_C_FLAGS", format!("/DWIN32 /D_WINDOWS /utf-8 /MP{extra}"))
-        .define("CMAKE_CXX_FLAGS", format!("/DWIN32 /D_WINDOWS /EHsc /utf-8 /MP{extra}"))
-        .define("CMAKE_C_FLAGS_RELEASE", "/O2 /Ob2 /DNDEBUG")
-        .define("CMAKE_CXX_FLAGS_RELEASE", "/O2 /Ob2 /DNDEBUG")
+        .build_target("whisper");
+    if msvc {
+        config
+            .define("CMAKE_POLICY_DEFAULT_CMP0091", "NEW")
+            .define("CMAKE_MSVC_RUNTIME_LIBRARY", runtime)
+            .define("CMAKE_C_FLAGS", format!("/DWIN32 /D_WINDOWS /utf-8 /MP{extra}"))
+            .define("CMAKE_CXX_FLAGS", format!("/DWIN32 /D_WINDOWS /EHsc /utf-8 /MP{extra}"))
+            .define("CMAKE_C_FLAGS_RELEASE", "/O2 /Ob2 /DNDEBUG")
+            .define("CMAKE_CXX_FLAGS_RELEASE", "/O2 /Ob2 /DNDEBUG");
+    } else {
+        // macOS: the processor only (no Metal, no BLAS), as on Windows
+        config
+            .define("CMAKE_C_FLAGS_RELEASE", "-O3 -DNDEBUG")
+            .define("CMAKE_CXX_FLAGS_RELEASE", "-O3 -DNDEBUG")
+            .define("GGML_METAL", "OFF")
+            .define("GGML_BLAS", "OFF")
+            .define("GGML_ACCELERATE", "OFF");
+    }
+    let built = config
         .define("BUILD_SHARED_LIBS", "OFF")
         // the source is the release itself, so it carries the release's name
         .define("WHISPER_BUILD_IS_DEV", "OFF")
@@ -151,15 +168,18 @@ fn voice(within: bool) {
     // the libraries stay where they were built: nothing is installed
     let build = built.join("build");
     for library in ["whisper", "ggml", "ggml-cpu", "ggml-base"] {
-        let file = format!("{library}.lib");
+        let file = if msvc { format!("{library}.lib") } else { format!("lib{library}.a") };
         let folder = folder_of(&build, &file).unwrap_or_else(|| panic!("{file} was not built under {}", build.display()));
         println!("cargo:rustc-link-search=native={}", folder.display());
         println!("cargo:rustc-link-lib=static={library}");
     }
 
     let mut shim = cc::Build::new();
-    for flag in pathmap.iter().flatten() {
-        shim.flag(flag);
+    if msvc {
+        for flag in pathmap.iter().flatten() {
+            shim.flag(flag);
+        }
+        shim.flag("/utf-8");
     }
     shim.cpp(true)
         .std("c++17")
@@ -170,7 +190,28 @@ fn voice(within: bool) {
         .file("src/voice_shim.cpp")
         .include(source.join("include"))
         .include(source.join("ggml/include"))
-        .flag("/utf-8")
         .warnings(false)
         .compile("claudedo_voice");
+}
+
+/// macOS: the native half of ClaudeDo's eyes and mouse (engine/mac-mcp.mjs),
+/// built from engine/mac-helper.swift with the Swift compiler of the Xcode
+/// command line tools into engine/bin/mac-helper, where the engine folder
+/// (and with it the app bundle) takes it along.
+fn mac_helper() {
+    let source = Path::new("../engine/mac-helper.swift");
+    println!("cargo:rerun-if-changed=../engine/mac-helper.swift");
+    let target = Path::new("../engine/bin/mac-helper");
+    let _ = fs::create_dir_all("../engine/bin");
+    let status = std::process::Command::new("swiftc")
+        // the oldest macOS ClaudeDo runs on (tauri.macos.conf.json)
+        .args(["-O", "-target", "arm64-apple-macos13.5", "-o"])
+        .arg(target)
+        .arg(source)
+        .status();
+    match status {
+        Ok(status) if status.success() => {}
+        Ok(status) => panic!("swiftc could not build engine/mac-helper.swift ({status})"),
+        Err(error) => panic!("swiftc was not found: install the Xcode command line tools with `xcode-select --install` ({error})"),
+    }
 }

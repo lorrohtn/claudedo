@@ -10,24 +10,43 @@
 //! the tray for the shortcut. Switching off takes the line away again, and so
 //! does the uninstaller.
 //!
+//! On macOS the start-up list is a LaunchAgent of the user's own:
+//!
+//!   ~/Library/LaunchAgents/com.claudedo.app.plist
+//!     ProgramArguments = ["<where this program is>", "--hidden"], RunAtLoad
+//!
+//! launchd then starts ClaudeDo at login without its window, in the same way.
+//! The program and its arguments are read back from that file as one line,
+//! written as on Windows, so both are weighed the same.
+//!
 //! At every start ClaudeDo reads that line once, to say in the log how the
 //! switch stands. Where it was on and is off without ClaudeDo's doing, the
 //! window says so (`dropped`). ClaudeDo never puts the line back by itself:
 //! a program that restores its own start-up line after someone took it away
 //! is not what this is.
 
+#[cfg(windows)]
 use std::ffi::c_void;
 
 use serde::Serialize;
+#[cfg(windows)]
 use windows::core::{w, PCWSTR};
+#[cfg(windows)]
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+#[cfg(windows)]
 use windows::Win32::System::Registry::{
     RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ, RRF_NOEXPAND, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
 };
 
+#[cfg(windows)]
 const KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 /// The name of the line. The uninstaller removes the line with this name.
+#[cfg(windows)]
 const NAME: PCWSTR = w!("ClaudeDo");
+
+/// The label of the LaunchAgent, and the name of its file.
+#[cfg(target_os = "macos")]
+const LABEL: &str = "com.claudedo.app";
 
 /// How the start-up list stands, for the switch in the settings.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -76,6 +95,7 @@ fn mine() -> Result<String, String> {
 }
 
 /// The line under ClaudeDo's name. None: there is none.
+#[cfg(windows)]
 fn read() -> Result<Option<String>, String> {
     let kinds = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND;
     let unread = |code: u32| format!("Windows' start-up list could not be read (error {code}).");
@@ -110,6 +130,7 @@ pub(crate) fn state() -> Result<Autostart, String> {
 
 /// Flip the switch. On: the line for this program, over whatever is there
 /// under ClaudeDo's name. Off: that line goes, whatever it starts.
+#[cfg(windows)]
 pub(crate) fn set(on: bool) -> Result<Autostart, String> {
     if on {
         let line = mine()?;
@@ -128,6 +149,121 @@ pub(crate) fn set(on: bool) -> Result<Autostart, String> {
     let now = state()?;
     if now.on != on || (!on && now.elsewhere.is_some()) {
         return Err("Windows' start-up list did not keep the change.".into());
+    }
+    Ok(now)
+}
+
+// ---------------------------------------------------------------- macOS
+
+/// Where the LaunchAgent is written: the user's own LaunchAgents folder.
+#[cfg(target_os = "macos")]
+fn agent_file() -> Result<std::path::PathBuf, String> {
+    let home = std::env::var_os("HOME").filter(|home| !home.is_empty()).ok_or("ClaudeDo could not find your home folder.")?;
+    Ok(std::path::PathBuf::from(home).join("Library").join("LaunchAgents").join(format!("{LABEL}.plist")))
+}
+
+/// A text as it may stand between the tags of a property list.
+#[cfg(any(target_os = "macos", test))]
+fn xml_escaped(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&apos;")
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn xml_unescaped(text: &str) -> String {
+    text.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&")
+}
+
+/// The LaunchAgent that starts this program at login, without its window.
+#[cfg(any(target_os = "macos", test))]
+fn plist_for(label: &str, program: &str) -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+<plist version=\"1.0\">\n\
+<dict>\n\
+\t<key>Label</key>\n\
+\t<string>{}</string>\n\
+\t<key>ProgramArguments</key>\n\
+\t<array>\n\
+\t\t<string>{}</string>\n\
+\t\t<string>--hidden</string>\n\
+\t</array>\n\
+\t<key>RunAtLoad</key>\n\
+\t<true/>\n\
+\t<key>ProcessType</key>\n\
+\t<string>Interactive</string>\n\
+\t<key>LimitLoadToSessionType</key>\n\
+\t<string>Aqua</string>\n\
+</dict>\n\
+</plist>\n",
+        xml_escaped(label),
+        xml_escaped(program)
+    )
+}
+
+/// What a LaunchAgent starts, written as one line the way `line_for` writes
+/// it: the program in quotes and its arguments behind it. None: the file
+/// has no ProgramArguments that this can read (a binary property list, say).
+#[cfg(any(target_os = "macos", test))]
+fn line_of_plist(xml: &str) -> Option<String> {
+    let after = &xml[xml.find("<key>ProgramArguments</key>")? + "<key>ProgramArguments</key>".len()..];
+    let array = after.trim_start().strip_prefix("<array>")?;
+    let array = &array[..array.find("</array>")?];
+    let mut args = Vec::new();
+    let mut rest = array;
+    while let Some(start) = rest.find("<string>") {
+        let body = &rest[start + "<string>".len()..];
+        let end = body.find("</string>")?;
+        args.push(xml_unescaped(&body[..end]));
+        rest = &body[end + "</string>".len()..];
+    }
+    let (program, words) = args.split_first()?;
+    let mut line = format!("\"{program}\"");
+    for word in words {
+        line.push(' ');
+        line.push_str(word);
+    }
+    Some(line)
+}
+
+/// The line of ClaudeDo's LaunchAgent. None: there is none.
+#[cfg(target_os = "macos")]
+fn read() -> Result<Option<String>, String> {
+    let file = agent_file()?;
+    match std::fs::read(&file) {
+        Ok(bytes) => {
+            let text = String::from_utf8_lossy(&bytes);
+            // a file that is there but cannot be read as a list of arguments
+            // is something else under ClaudeDo's name
+            Ok(Some(line_of_plist(&text).unwrap_or_else(|| file.display().to_string())))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("The login items of this Mac could not be read: {e}")),
+    }
+}
+
+/// Flip the switch. On: the LaunchAgent for this program, over whatever is
+/// there under ClaudeDo's name. Off: that file goes, whatever it starts.
+#[cfg(target_os = "macos")]
+pub(crate) fn set(on: bool) -> Result<Autostart, String> {
+    let file = agent_file()?;
+    if on {
+        let program = std::env::current_exe().map_err(|e| format!("ClaudeDo could not find out where it is itself: {e}"))?;
+        if let Some(folder) = file.parent() {
+            std::fs::create_dir_all(folder).map_err(|e| format!("macOS did not take ClaudeDo into its login items: {e}"))?;
+        }
+        std::fs::write(&file, plist_for(LABEL, &program.display().to_string())).map_err(|e| format!("macOS did not take ClaudeDo into its login items: {e}"))?;
+    } else {
+        match std::fs::remove_file(&file) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("macOS did not take ClaudeDo out of its login items: {e}")),
+        }
+    }
+    // what is there now is read back, instead of believing the write
+    let now = state()?;
+    if now.on != on || (!on && now.elsewhere.is_some()) {
+        return Err("The login items of this Mac did not keep the change.".into());
     }
     Ok(now)
 }
@@ -169,5 +305,21 @@ mod tests {
         let bare = r#""C:\Apps\ClaudeDo\claudedo.exe""#.to_string();
         assert_eq!(weigh(Some(bare.clone()), &mine), Autostart { on: false, elsewhere: Some(bare) });
         assert_eq!(weigh(Some("  ".into()), &mine), Autostart { on: false, elsewhere: None });
+    }
+
+    #[test]
+    fn a_launch_agent_reads_back_as_the_line_it_was_written_for() {
+        let program = "/Applications/Claude & Do.app/Contents/MacOS/claudedo";
+        let plist = plist_for("com.claudedo.app", program);
+        assert!(plist.contains("<string>/Applications/Claude &amp; Do.app/Contents/MacOS/claudedo</string>"));
+        assert!(plist.contains("<key>RunAtLoad</key>\n\t<true/>"));
+        let line = line_of_plist(&plist).unwrap();
+        assert_eq!(line, line_for(program));
+        assert_eq!(weigh(Some(line), &line_for(program)), Autostart { on: true, elsewhere: None });
+        // one for a program in another place is not this one
+        let other = line_of_plist(&plist_for("com.claudedo.app", "/Users/me/old/claudedo")).unwrap();
+        assert_eq!(weigh(Some(other.clone()), &line_for(program)), Autostart { on: false, elsewhere: Some(other) });
+        // a file without arguments that can be read gives no line
+        assert_eq!(line_of_plist("bplist00garbage"), None);
     }
 }

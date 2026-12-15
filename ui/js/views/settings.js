@@ -2,6 +2,9 @@ import { h } from '../dom.js';
 import { spoken, spokenChoices } from '../voice.js';
 import { THEMES, theme } from '../themes.js';
 
+/** ClaudeDo runs on a Mac: the parts and the words of macOS. */
+const MAC = /Mac/.test(navigator.platform || navigator.userAgent);
+
 // The parts a task needs, under the names the program reports them by, and
 // what brings a missing one in. `engine` is what the program said: it knows
 // where ClaudeDo's engine folder is, or where it looked for it.
@@ -10,9 +13,13 @@ const PARTS = [
   ['link', 'Claude Agent SDK', (engine) => (engine.folderFound
     ? `Open a terminal in ${engine.folder} and run: npm install`
     : `ClaudeDo's engine folder, with sidecar.mjs and package.json in it, belongs at ${engine.folder}`)],
-  ['claude', 'Claude Code', () => 'Comes with the Claude Agent SDK. Without that: install Claude Code for this Windows account.'],
-  ['windowsMcp', 'Windows-MCP', () => 'Run in a terminal: uv tool install windows-mcp'],
-  ['keys', 'Typing script', (engine) => `ClaudeDo's own keys.ps1 belongs in ${engine.folder}, unchanged, and needs Windows PowerShell. Installing ClaudeDo again puts it back.`],
+  ['claude', 'Claude Code', () => (MAC ? 'Comes with the Claude Agent SDK. Without that: install Claude Code for this Mac account.' : 'Comes with the Claude Agent SDK. Without that: install Claude Code for this Windows account.')],
+  MAC
+    ? ['windowsMcp', 'Screen and mouse', (engine) => `mac-mcp.mjs and bin/mac-helper belong in ${engine.folder}. Building ClaudeDo again (cargo build) makes bin/mac-helper.`]
+    : ['windowsMcp', 'Windows-MCP', () => 'Run in a terminal: uv tool install windows-mcp'],
+  MAC
+    ? ['keys', 'Keyboard', () => 'Allow ClaudeDo in System Settings, Privacy & Security, Accessibility.']
+    : ['keys', 'Typing script', (engine) => `ClaudeDo's own keys.ps1 belongs in ${engine.folder}, unchanged, and needs Windows PowerShell. Installing ClaudeDo again puts it back.`],
 ];
 
 // What Claude may do on top of seeing the screen and using the mouse, the
@@ -21,9 +28,9 @@ const PARTS = [
 // the three that reach into this PC start switched off.
 const EXTRAS = [
   ['web', 'Search the web'],
-  ['powershell', 'Run PowerShell commands, start programs directly'],
+  ['powershell', MAC ? 'Run Terminal (zsh) commands, start programs directly' : 'Run PowerShell commands, start programs directly'],
   ['files', 'Read and write files directly'],
-  ['system', 'Change registry, end processes'],
+  ['system', MAC ? 'End processes' : 'Change registry, end processes'],
 ];
 const ABOUT_WEB = 'Search the web: Claude looks things up by itself, as it does in the Claude app. '
   + 'The search runs at Anthropic, so what Claude searches for goes there. Nothing on this PC is touched by it.';
@@ -35,7 +42,7 @@ const NAMED = {
 };
 // The keys that can be the hotkey with nothing held. The program has the same list.
 const ALONE = ['Home', 'End', 'Insert', 'PageUp', 'PageDown'];
-const NOT_A_HOTKEY = 'Use Ctrl, Alt or Win together with a key. On their own only Home, End, Insert, Page Up and Page Down can be the hotkey.';
+const NOT_A_HOTKEY = MAC ? 'Use Cmd, Ctrl, Option or Shift together with a key. On their own only Home, End, Insert, Page Up and Page Down can be the hotkey.' : 'Use Ctrl, Alt or Win together with a key. On their own only Home, End, Insert, Page Up and Page Down can be the hotkey.';
 
 const TEST = 'Test the Esc key';
 const ABOUT_TEST = 'Some windows keep the keyboard to themselves, a Remote Desktop in full screen for one. '
@@ -43,7 +50,7 @@ const ABOUT_TEST = 'Some windows keep the keyboard to themselves, a Remote Deskt
   + 'The test listens for 10 seconds, so you can press Esc in the window Claude is going to work in.';
 const ABOUT_CLAUDE = 'Claude works through Claude Code, with a Claude sign-in that is ClaudeDo\'s own: the Claude app and Claude Code in a terminal keep theirs. '
   + 'ClaudeDo itself makes no connection to the internet.';
-const SIGNING_IN = 'Claude Code opened its sign-in in a console window. Finish it there and in your browser. This list is read again when that window closes.';
+const SIGNING_IN = MAC ? 'Claude Code opened its sign-in in Terminal. Finish it there and in your browser. This list is read again when that window closes.' : 'Claude Code opened its sign-in in a console window. Finish it there and in your browser. This list is read again when that window closes.';
 const SWITCHING = 'ClaudeDo signed out, and Claude Code opened its sign-in in a console window. '
   + 'Your browser signs in with the account claude.ai has open there: check that it is the one you want before you approve. '
   + 'This list is read again when that window closes.';
@@ -58,7 +65,7 @@ function whose(engine) {
   const org = engine.org && !engine.org.includes(engine.email) ? engine.org : '';
   return [engine.email, [plan, org].filter(Boolean).join(', ')].filter(Boolean).join(' · ');
 }
-const START_WITH_WINDOWS = 'Windows then starts ClaudeDo when you sign in, without its window. It waits in the tray for the hotkey. '
+const START_WITH_WINDOWS = MAC ? 'macOS then starts ClaudeDo when you log in, without its window. It waits in the menu bar for the hotkey. The switch puts one file in your own LaunchAgents folder.' : 'Windows then starts ClaudeDo when you sign in, without its window. It waits in the tray for the hotkey. '
   + 'The switch puts one line in your own Windows start-up list. On a managed PC, security software may report a program that does that.';
 const ABOUT_AHEAD = 'ClaudeDo then starts Claude Code and the engine as soon as you type a message, so the task begins a few seconds sooner. '
   + 'They get no task until you send one, and they are ended when you hide this window or stop typing for three minutes.';
@@ -353,7 +360,7 @@ export function settingsView(ctx) {
         'aria-checked': String(on),
         'data-key': 'autostart',
         onclick: () => setAutostart(!on),
-      }, 'Start with Windows', h('span.switch__track', { 'aria-hidden': 'true' })),
+      }, MAC ? 'Open at login' : 'Start with Windows', h('span.switch__track', { 'aria-hidden': 'true' })),
       autostart?.elsewhere ? [
         h('p.hint.hint--bad.path', null, `Windows now starts something else under ClaudeDo's name when you sign in: ${autostart.elsewhere}`),
         h('div.actions', null,

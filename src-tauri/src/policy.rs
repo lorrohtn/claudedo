@@ -653,6 +653,8 @@ mod tests {
         assert!(denied(judge("mcp__claudedo__type_text", &json!({ "text": "" }), OFF)));
         assert!(denied(judge("mcp__claudedo__type_text", &json!({ "text": "esc\u{1b}" }), OFF)));
         assert!(denied(judge("mcp__claudedo__press_keys", &json!({}), OFF)));
+        // on a Mac win+r is cmd+r, which can be pressed
+        #[cfg(windows)]
         assert!(denied(judge("mcp__claudedo__press_keys", &json!({ "keys": "win+r" }), OFF)));
         assert!(denied(judge("mcp__claudedo__press_keys", &json!({ "keys": "enter", "times": 0 }), OFF)));
         assert!(denied(judge("mcp__claudedo__press_keys", &json!({ "keys": "enter", "times": 51 }), OFF)));

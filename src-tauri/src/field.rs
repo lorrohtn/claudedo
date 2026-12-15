@@ -8,6 +8,10 @@
 //!
 //! ClaudeDo does not ask what kind of field has the keyboard: it puts the
 //! login where Claude put the keyboard. The user asked for that (14-12-2026).
+//!
+//! On macOS the program is the name of the application the window in front
+//! belongs to, in small letters ("google chrome"), and its title is empty
+//! where the user has not allowed ClaudeDo to record the screen (guard.rs).
 
 use crate::guard;
 
@@ -48,6 +52,7 @@ impl No {
     /// For the log: what was wrong, without a name of a login or a title of a window.
     pub fn said(&self) -> String {
         match self {
+            No::Keeper if cfg!(target_os = "macos") => "1password or its touch id prompt is in front".to_string(),
             No::Keeper => "1password or its windows hello prompt is in front".to_string(),
             No::Program(Some(program)) => format!("the window in front belongs to {program}, not to the program of the login"),
             No::Program(None) => "the program of the window in front is not known".to_string(),

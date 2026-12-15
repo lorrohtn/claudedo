@@ -9,7 +9,7 @@ Press <kbd>Esc</kbd> at any moment and every key is yours again.
 
 <br>
 
-![Platform](https://img.shields.io/badge/platform-Windows%2010%20%C2%B7%2011-9146ff?style=for-the-badge&labelColor=0c0914)
+![Platform](https://img.shields.io/badge/platform-Windows%2010%20%C2%B7%2011%20%C2%B7%20macOS-9146ff?style=for-the-badge&labelColor=0c0914)
 ![Tauri](https://img.shields.io/badge/built%20with-Tauri%202-9146ff?style=for-the-badge&labelColor=0c0914)
 ![Rust](https://img.shields.io/badge/core-Rust-9146ff?style=for-the-badge&labelColor=0c0914)
 [![License](https://img.shields.io/badge/license-MIT-9146ff?style=for-the-badge&labelColor=0c0914)](LICENSE)
@@ -208,6 +208,37 @@ node tools\serve.mjs
 ```
 
 The last one serves the window with made-up data at `http://localhost:4320`, so the design can be looked at in a browser. Add `?vault=open`, `?onepassword=ready`, `?theme=gold` and the like to the address; `ui\js\preview.js` lists them all.
+
+<br>
+
+### macOS
+
+ClaudeDo also runs on a Mac with Apple Silicon (M1 or newer), macOS 13.5 or newer. The parts that are Windows' own have a Mac counterpart:
+
+| On Windows | On a Mac |
+|:--|:--|
+| Windows-MCP | `engine/mac-mcp.mjs` with `engine/mac-helper.swift`: the same tool names, so the same rules apply |
+| `keys.ps1` | key presses through macOS itself (CGEvent), in the program |
+| DPAPI | a key in the login Keychain |
+| Windows Hello | Touch ID |
+| a job object | a process group, ended as a whole by <kbd>Esc</kbd> |
+| the Run key | a LaunchAgent, "Open at login" |
+
+**Install the download.** Open `ClaudeDo_<version>_aarch64.dmg` and drag ClaudeDo to Applications. The app is not signed with an Apple Developer ID, so macOS refuses it the first time: open System Settings, Privacy & Security, scroll down to "ClaudeDo was blocked" and click **Open Anyway**. Or run once in Terminal:
+
+```bash
+xattr -dr com.apple.quarantine /Applications/ClaudeDo.app
+```
+
+Then allow ClaudeDo under **Accessibility** and **Screen & System Audio Recording** in Privacy & Security, when it asks, and sign in under Settings, Sign in. Node.js comes inside the app. <kbd>Home</kbd> and <kbd>End</kbd> are <kbd>fn</kbd>+<kbd>←</kbd> and <kbd>fn</kbd>+<kbd>→</kbd> on a Mac keyboard.
+
+**Build the download.** With the Xcode command line tools, Rust, the Tauri CLI and Node.js installed, and the speech model in `src-tauri/voice/`:
+
+```bash
+tools/mac-dist.sh
+```
+
+The DMG lands in `release/`.
 
 <br>
 

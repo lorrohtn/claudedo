@@ -7,10 +7,10 @@ export function homeView(ctx) {
   let chats = [];
   const list = h('div.chats');
   const box = composer(ctx, {
-    placeholder: 'What should Claude do on this PC?',
+    placeholder: 'What should Claude do on this computer?',
     send: (text) => ctx.open('chat', { first: text }),
   });
-  // Only there while a part Claude needs is missing on this PC.
+  // Only there while a part Claude needs is missing on this computer.
   const notice = h('button.notice', { type: 'button', hidden: true, onclick: () => ctx.open('settings') },
     h('span.notice__text'),
     h('span.notice__go', null, 'Open settings'));
@@ -32,11 +32,11 @@ export function homeView(ctx) {
       ctx.open('settings');
     },
   },
-    h('span.notice__text', null, 'Start with Windows was switched off outside ClaudeDo.'),
+    h('span.notice__text', null, (/Mac/.test(navigator.platform || navigator.userAgent) ? 'Open at login' : 'Start with Windows') + ' was switched off outside ClaudeDo.'),
     h('span.notice__go', null, 'Open settings'));
 
   const el = h('section.home', null,
-    h('p.lede', null, 'Hand Claude the keys to this PC. Esc takes them back.'),
+    h('p.lede', null, 'Hand Claude the keys to this computer. Esc takes them back.'),
     h('div', null, notice, vaultNotice, startNotice, box.el),
     list);
 
@@ -73,13 +73,13 @@ export function homeView(ctx) {
     }
   }
 
-  /** Is everything a task needs on this PC? If not, say so before a task is typed. */
+  /** Is everything a task needs on this computer? If not, say so before a task is typed. */
   async function check() {
     try {
       const engine = await ctx.call('engine_status', { account: false });
       const missing = engine.missing.length;
       notice.hidden = engine.ready;
-      notice.firstChild.textContent = `Claude cannot start yet: ${missing} ${missing === 1 ? 'part is' : 'parts are'} missing on this PC.`;
+      notice.firstChild.textContent = `Claude cannot start yet: ${missing} ${missing === 1 ? 'part is' : 'parts are'} missing on this computer.`;
     } catch {
       notice.hidden = true;
     }

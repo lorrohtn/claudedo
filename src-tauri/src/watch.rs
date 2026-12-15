@@ -34,14 +34,24 @@
 //!
 //! The deciding (`Vigil`) and the comparing (`differ`) touch nothing of
 //! Windows, so they are tested. Taking a picture (`see`) is run by no test.
+//!
+//! On macOS the window server is asked for a copy of the screen that holds
+//! the window in front (guard.rs, `front_bounds`), and Core Graphics draws it
+//! into a small picture in memory, an eighth of the screen's size in points
+//! each way. That is only done where the user has already allowed ClaudeDo
+//! to record the screen: ClaudeDo never asks for that permission from here.
+//! Without it there is no picture, and a wait takes as long as Claude asked.
 
+#[cfg(windows)]
 use std::ffi::c_void;
 use std::time::Duration;
 
+#[cfg(windows)]
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, GetDC, GetMonitorInfoW, MonitorFromWindow, ReleaseDC, SelectObject, SetStretchBltMode, StretchBlt, BITMAPINFO,
     BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, COLORONCOLOR, DIB_RGB_COLORS, MONITORINFO, MONITOR_DEFAULTTOPRIMARY, SRCCOPY,
 };
+#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
 /// How much smaller the picture is than the screen, each way.
@@ -260,6 +270,7 @@ fn reduced(pixels: i32) -> usize {
 
 /// The screen that holds the window in front, as it is now, made small.
 /// None: Windows did not give it.
+#[cfg(windows)]
 pub fn see() -> Option<Picture> {
     unsafe {
         let mut monitor = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
@@ -305,6 +316,45 @@ pub fn see() -> Option<Picture> {
         ReleaseDC(None, screen);
         picture
     }
+}
+
+/// The screen that holds the window in front, as it is now, made small.
+/// None: ClaudeDo may not record the screen, or macOS did not give it.
+#[cfg(target_os = "macos")]
+pub fn see() -> Option<Picture> {
+    use core_graphics::access::ScreenCaptureAccess;
+    use core_graphics::base::{kCGBitmapByteOrder32Little, kCGImageAlphaNoneSkipFirst};
+    use core_graphics::color_space::CGColorSpace;
+    use core_graphics::context::{CGContext, CGInterpolationQuality};
+    use core_graphics::display::{CGDirectDisplayID, CGDisplay, CGGetDisplaysWithRect};
+    use core_graphics::geometry::{CGPoint, CGRect, CGSize};
+
+    // only with the permission the user gave already; this never asks for it
+    if !ScreenCaptureAccess.preflight() {
+        return None;
+    }
+    // no window in front: the main screen
+    let display = crate::guard::front_bounds()
+        .and_then(|front| {
+            let (mut id, mut count): (CGDirectDisplayID, u32) = (0, 0);
+            let found = unsafe { CGGetDisplaysWithRect(front, 1, &mut id, &mut count) } == 0 && count > 0;
+            found.then(|| CGDisplay::new(id))
+        })
+        .unwrap_or_else(CGDisplay::main);
+    let edges = display.bounds();
+    let (left, top) = (edges.origin.x.round() as i32, edges.origin.y.round() as i32);
+    let (width, height) = (edges.size.width.round() as i32, edges.size.height.round() as i32);
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    let (wide, high) = (reduced(width), reduced(height));
+    let image = display.image()?;
+    // four bytes a point, in memory blue, green, red and one that is not used, as on Windows
+    let mut small = CGContext::create_bitmap_context(None, wide, high, 8, wide * 4, &CGColorSpace::create_device_rgb(), kCGImageAlphaNoneSkipFirst | kCGBitmapByteOrder32Little);
+    small.set_interpolation_quality(CGInterpolationQuality::CGInterpolationQualityNone);
+    small.draw_image(CGRect::new(&CGPoint::new(0.0, 0.0), &CGSize::new(wide as f64, high as f64)), &image);
+    let dots = small.data().get(..wide * high * 4)?.to_vec();
+    Some(Picture { screen: (left, top, left + width, top + height), wide, high, dots })
 }
 
 #[cfg(test)]

@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- macOS only: merged by Tauri into ClaudeDo.app's own Info.plist -->
+	<key>NSMicrophoneUsageDescription</key>
+	<string>ClaudeDo listens only while you hold the microphone key, and turns what you say into text on this Mac.</string>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>ClaudeDo opens Terminal for the Claude Code sign-in, and Claude may control apps when you allow it.</string>
+	<key>LSUIElement</key>
+	<true/>
+</dict>
+</plist>

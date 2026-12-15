@@ -92,6 +92,7 @@ mod veil;
 mod voice;
 mod watch;
 
+#[cfg(windows)]
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -103,8 +104,11 @@ use tauri::menu::{MenuBuilder, MenuItemBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::window::Color;
 use tauri::{AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
+#[cfg(windows)]
 use windows::Win32::Foundation::{COLORREF, HWND};
+#[cfg(windows)]
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND};
+#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowDisplayAffinity, GetWindowLongPtrW, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE, HWND_TOPMOST, LWA_ALPHA,
     SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WS_EX_TOOLWINDOW,
@@ -120,6 +124,11 @@ const WORKING: &str = "Claude is working. Wait until it is done, or stop it with
 /// How long the main thread gets to put the window away and to mark the
 /// screens, before the call that waits for it is refused.
 const AWAY: Duration = Duration::from_secs(5);
+/// What the switch that starts ClaudeDo with the system is called, in the log.
+#[cfg(not(target_os = "macos"))]
+const AUTOSTART: &str = "start with Windows";
+#[cfg(target_os = "macos")]
+const AUTOSTART: &str = "open at login";
 
 /// Where a run stands.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
@@ -463,7 +472,7 @@ fn set_autostart(shared: State<'_, Shared>, on: bool) -> Result<autostart::Autos
         return Err("Settings are locked while Claude is working.".into());
     }
     let now = autostart::set(on)?;
-    log::line(&format!("settings: start with Windows is now {}", if on { "on" } else { "off" }));
+    log::line(&format!("settings: {AUTOSTART} is now {}", if on { "on" } else { "off" }));
     // the user's own flip is written down, so the next start does not take it for someone else's
     shared.store.set_autostart_seen(now.is_on());
     shared.autostart_dropped.store(false, Ordering::Relaxed);
@@ -881,6 +890,7 @@ fn unlock(app: AppHandle, shared: State<'_, Shared>) {
 
 // ---------------------------------------------------------------- the window
 
+#[cfg(windows)]
 pub(crate) fn hw(win: &WebviewWindow) -> Option<HWND> {
     let raw = win.hwnd().ok()?.0 as isize;
     if raw == 0 {
@@ -985,9 +995,14 @@ fn settle_bounds(app: &AppHandle, bounds: Bounds, scale: f64) {
 /// the thin edge around it, in the colour of the lines inside, and what is
 /// behind the page.
 fn paint_edge(win: &WebviewWindow, theme: &str) {
-    let (ink, [r, g, b]) = store::surface(theme);
+    let (ink, edge) = store::surface(theme);
     let _ = win.set_background_color(Some(Color(ink[0], ink[1], ink[2], 255)));
+    // on macOS the edge of the window is the system's own
+    #[cfg(not(windows))]
+    let _ = edge;
+    #[cfg(windows)]
     if let Some(h) = hw(win) {
+        let [r, g, b] = edge;
         // Windows writes the colour blue first
         let edge = COLORREF(u32::from(b) << 16 | u32::from(g) << 8 | u32::from(r));
         unsafe {
@@ -1017,6 +1032,8 @@ fn build_window(app: &AppHandle, bounds: Option<Bounds>) -> tauri::Result<Webvie
         // the colour of the page, so the window is never white while the page loads
         .background_color(Color(ink[0], ink[1], ink[2], 255))
         .build()?;
+    // on macOS the corners are left as the system draws them
+    #[cfg(windows)]
     if let Some(h) = hw(&win) {
         unsafe {
             let round = DWMWCP_ROUND;
@@ -1056,6 +1073,7 @@ fn remember_bounds(app: &AppHandle, win: &WebviewWindow) {
 /// Put a window on the screen without giving it the keyboard, or take it off
 /// again, by asking Windows directly. For the window while it is dressed for
 /// a run, and for the windows that lie over the screens (veil.rs).
+#[cfg(windows)]
 pub(crate) fn glass(win: &WebviewWindow, up: bool) {
     if let Some(h) = hw(win) {
         unsafe {
@@ -1068,6 +1086,7 @@ pub(crate) fn glass(win: &WebviewWindow, up: bool) {
 /// Windows draws such a window only once it was told how solid it is. This
 /// says: as solid as what it shows, nothing taken off. It comes after the
 /// window was made one the mouse goes through.
+#[cfg(windows)]
 pub(crate) fn solid(win: &WebviewWindow) {
     if let Some(h) = hw(win) {
         unsafe {
@@ -1082,6 +1101,7 @@ pub(crate) fn solid(win: &WebviewWindow) {
 /// the keyboard and without moving it. A menu, a tooltip or the taskbar that
 /// came up after it would otherwise lie over what is drawn in it. Windows is
 /// asked and not waited for, so this can be said from any thread.
+#[cfg(windows)]
 pub(crate) fn on_top(win: &WebviewWindow) {
     if let Some(h) = hw(win) {
         unsafe {
@@ -1096,6 +1116,7 @@ pub(crate) fn on_top(win: &WebviewWindow) {
 /// window a tool window. This is done while the window is off the screen, and
 /// after the last thing the windowing library changes about it: the library
 /// writes the whole set of marks anew each time and would leave this one out.
+#[cfg(windows)]
 pub(crate) fn aside(win: &WebviewWindow) {
     if let Some(h) = hw(win) {
         unsafe {
@@ -1108,10 +1129,141 @@ pub(crate) fn aside(win: &WebviewWindow) {
 /// Does Windows leave the window out of every picture of the screen? Windows
 /// itself is asked, because the windowing library does not say whether its
 /// request for that was taken.
+#[cfg(windows)]
 pub(crate) fn out_of_pictures(win: &WebviewWindow) -> bool {
     let Some(h) = hw(win) else { return false };
     let mut affinity = 0u32;
     unsafe { GetWindowDisplayAffinity(h, &mut affinity).is_ok() && affinity == WDA_EXCLUDEFROMCAPTURE.0 }
+}
+
+// ---------------------------------------------------------------- the same on macOS
+//
+// The windowing library does most of it: always on top, shown and hidden,
+// the mouse let through, kept out of pictures (NSWindow sharingType none).
+// What it has no call for is asked of AppKit directly (`appkit`): the level
+// the windows over the screens float at, on which Spaces they are, whether
+// a window is kept out of pictures, and showing ClaudeDo's windows again
+// without making ClaudeDo the application in use.
+
+/// The few things of AppKit the windowing library has no call for, asked of
+/// the Objective-C runtime directly. Only ever on the main thread.
+#[cfg(target_os = "macos")]
+mod appkit {
+    use std::ffi::{c_char, c_void, CStr};
+
+    #[link(name = "objc", kind = "dylib")]
+    extern "C" {
+        fn objc_getClass(name: *const c_char) -> *mut c_void;
+        fn sel_registerName(name: *const c_char) -> *const c_void;
+        fn objc_msgSend();
+    }
+
+    /// NSScreenSaverWindowLevel: above menus, the Dock and the menu bar.
+    pub const OVER_ALL: usize = 1000;
+    /// NSWindowCollectionBehavior: on every Space, stays where it is when
+    /// the Space changes, passed by when the user cycles through windows, and
+    /// beside an application that fills the screen.
+    pub const EVERYWHERE: usize = (1 << 0) | (1 << 4) | (1 << 6) | (1 << 8);
+
+    unsafe fn sel(name: &CStr) -> *const c_void {
+        sel_registerName(name.as_ptr())
+    }
+
+    /// The one NSApplication of this program.
+    pub unsafe fn app() -> *mut c_void {
+        let class = objc_getClass(c"NSApplication".as_ptr());
+        if class.is_null() {
+            return class;
+        }
+        get(class, c"sharedApplication") as *mut c_void
+    }
+
+    /// Send a message without anything in it.
+    pub unsafe fn call(to: *mut c_void, name: &CStr) {
+        if to.is_null() {
+            return;
+        }
+        let send: unsafe extern "C" fn(*mut c_void, *const c_void) = std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+        send(to, sel(name));
+    }
+
+    /// Send a message with one whole number in it (an NSInteger or an NSUInteger).
+    pub unsafe fn set(to: *mut c_void, name: &CStr, value: usize) {
+        if to.is_null() {
+            return;
+        }
+        let send: unsafe extern "C" fn(*mut c_void, *const c_void, usize) = std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+        send(to, sel(name), value);
+    }
+
+    /// Ask for something that is a whole number or an object.
+    pub unsafe fn get(of: *mut c_void, name: &CStr) -> usize {
+        if of.is_null() {
+            return 0;
+        }
+        let send: unsafe extern "C" fn(*mut c_void, *const c_void) -> usize = std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+        send(of, sel(name))
+    }
+}
+
+/// Put a window on the screen without giving it the keyboard, or take it off
+/// again. ClaudeDo may have been hidden as an application when its window
+/// went away (`hide`): it comes back without becoming the application in
+/// use, so the keyboard stays where it is.
+#[cfg(target_os = "macos")]
+pub(crate) fn glass(win: &WebviewWindow, up: bool) {
+    if up {
+        unsafe { appkit::call(appkit::app(), c"unhideWithoutActivation") };
+        // a window that cannot become the key window is only laid in front
+        let _ = win.show();
+    } else {
+        let _ = win.hide();
+    }
+}
+
+/// Nothing to do on macOS: a window the mouse goes through is drawn as it is.
+#[cfg(target_os = "macos")]
+pub(crate) fn solid(_win: &WebviewWindow) {}
+
+/// Lay a window over the others in its level, without giving it the keyboard
+/// and without moving it; only a window that is on the screen. Can be said
+/// from any thread: AppKit is asked on the main thread.
+#[cfg(target_os = "macos")]
+pub(crate) fn on_top(win: &WebviewWindow) {
+    let window = win.clone();
+    let _ = win.run_on_main_thread(move || {
+        let Ok(ns) = window.ns_window() else { return };
+        unsafe {
+            if appkit::get(ns, c"isVisible") & 0xff != 0 {
+                appkit::call(ns, c"orderFrontRegardless");
+            }
+        }
+    });
+}
+
+/// Nothing to do on macOS: ClaudeDo has no Dock icon (`main`), so the
+/// application switcher passes all of its windows by.
+#[cfg(target_os = "macos")]
+pub(crate) fn aside(_win: &WebviewWindow) {}
+
+/// Does macOS leave the window out of pictures of the screen? AppKit is
+/// asked for its sharing type: none (0) is out of them.
+#[cfg(target_os = "macos")]
+pub(crate) fn out_of_pictures(win: &WebviewWindow) -> bool {
+    let Ok(ns) = win.ns_window() else { return false };
+    unsafe { appkit::get(ns, c"sharingType") == 0 }
+}
+
+/// A window over a screen (veil.rs) floats above everything there: menus,
+/// the Dock, the menu bar and an application that fills the screen, on
+/// every Space. Runs on the main thread.
+#[cfg(target_os = "macos")]
+pub(crate) fn over_all(win: &WebviewWindow) {
+    let Ok(ns) = win.ns_window() else { return };
+    unsafe {
+        appkit::set(ns, c"setLevel:", appkit::OVER_ALL);
+        appkit::set(ns, c"setCollectionBehavior:", appkit::EVERYWHERE);
+    }
 }
 
 fn show(app: &AppHandle) {
@@ -1127,17 +1279,25 @@ fn show(app: &AppHandle) {
         }
         glass(&win, true);
     } else {
+        // ClaudeDo may have been hidden as an application when the window went away
+        #[cfg(target_os = "macos")]
+        let _ = app.show();
         let _ = win.unminimize();
         let _ = win.show();
         app.state::<Shared>().up.store(true, Ordering::SeqCst);
         // Windows is asked, plainly, to put the window in front. The windowing
         // library's own set_focus is not used: when Windows refuses, that call
         // presses the Alt key for the user, and this window never does that.
+        #[cfg(windows)]
         if let Some(h) = hw(&win) {
             unsafe {
                 let _ = SetForegroundWindow(h);
             }
         }
+        // On macOS that call makes ClaudeDo the application in use, which
+        // is what the user asked for, and presses no key.
+        #[cfg(target_os = "macos")]
+        let _ = win.set_focus();
     }
     emit(app, json!({ "type": "shown" }));
 }
@@ -1153,6 +1313,11 @@ fn hide(app: &AppHandle) {
         glass(&win, false);
     } else {
         let _ = win.hide();
+        // On macOS the keyboard goes back to the application the user was
+        // in only once ClaudeDo itself steps aside. Its windows over the
+        // screens come back without it (`glass`).
+        #[cfg(target_os = "macos")]
+        let _ = app.hide();
         shared.up.store(false, Ordering::SeqCst);
         // nobody is typing a task in a window that is away
         shared.engine.cool("the window was put away");
@@ -1331,8 +1496,17 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
                 show(tray.app_handle());
             }
         });
+    #[cfg(not(target_os = "macos"))]
     if let Some(icon) = app.default_window_icon() {
         tray = tray.icon(icon.clone());
+    }
+    // on macOS the icon in the menu bar is the small picture, as a PNG
+    #[cfg(target_os = "macos")]
+    {
+        match tauri::image::Image::from_bytes(include_bytes!("../icons/32x32.png")) {
+            Ok(icon) => tray = tray.icon(icon),
+            Err(e) => log::line(&format!("tray icon: the picture could not be read: {e}")),
+        }
     }
     tray.build(app)?;
     Ok(())
@@ -1410,6 +1584,27 @@ fn main() {
             }
         })
         .setup(|app| {
+            // like the tray program it is on Windows: no icon in the Dock and
+            // no place in the application switcher, only the one in the menu bar
+            #[cfg(target_os = "macos")]
+            app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+            // macOS: Claude needs Accessibility (mouse, keys, reading windows)
+            // and Screen Recording (pictures of the screen). Where either is
+            // missing, macOS's own prompts for them are shown once at the
+            // start, by the engine's helper, which macOS counts as ClaudeDo.
+            #[cfg(target_os = "macos")]
+            {
+                let helper = engine::own_folders(app.handle()).into_iter().map(|dir| dir.join("engine").join("bin").join("mac-helper")).find(|file| file.is_file());
+                if let Some(helper) = helper {
+                    std::thread::spawn(move || {
+                        let said = std::process::Command::new(&helper).arg("trusted").output();
+                        let missing = said.map(|out| !String::from_utf8_lossy(&out.stdout).contains("\"accessibility\":true") || !String::from_utf8_lossy(&out.stdout).contains("\"screen\":true")).unwrap_or(false);
+                        if missing {
+                            let _ = std::process::Command::new(&helper).arg("ask").output();
+                        }
+                    });
+                }
+            }
             let handle = app.handle().clone();
             let dir = app.path().app_data_dir()?;
             let store = Store::open(dir.clone());
@@ -1442,12 +1637,12 @@ fn main() {
                 Ok(now) => {
                     let dropped = autostart::dropped(store.autostart_seen(), now.is_on());
                     let more = if dropped { ". It was on when ClaudeDo last looked, and ClaudeDo did not switch it off" } else { "" };
-                    log::line(&format!("settings: start with Windows is {}{more}", if now.is_on() { "on" } else { "off" }));
+                    log::line(&format!("settings: {AUTOSTART} is {}{more}", if now.is_on() { "on" } else { "off" }));
                     store.set_autostart_seen(now.is_on());
                     dropped
                 }
                 Err(e) => {
-                    log::line(&format!("settings: how start with Windows stands could not be read: {e}"));
+                    log::line(&format!("settings: how {AUTOSTART} stands could not be read: {e}"));
                     false
                 }
             };
