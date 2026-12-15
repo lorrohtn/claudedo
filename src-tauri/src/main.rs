@@ -1541,6 +1541,37 @@ fn menu_bar_icon(icon: &tauri::image::Image<'_>) -> tauri::image::Image<'static>
     tauri::image::Image::new_owned(rgba, wide as u32, high as u32)
 }
 
+/// macOS's permissions for Claude's mouse, keys and pictures of the screen.
+#[cfg(target_os = "macos")]
+mod permissions {
+    use core_foundation::base::TCFType;
+    use core_foundation::boolean::CFBoolean;
+    use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
+    use core_foundation::string::{CFString, CFStringRef};
+
+    #[link(name = "ApplicationServices", kind = "framework")]
+    extern "C" {
+        static kAXTrustedCheckOptionPrompt: CFStringRef;
+        fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> bool;
+    }
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGPreflightScreenCaptureAccess() -> bool;
+        fn CGRequestScreenCaptureAccess() -> bool;
+    }
+
+    /// Has ClaudeDo Accessibility and Screen Recording? Where not, macOS
+    /// shows its prompt, which also puts ClaudeDo on the list in System
+    /// Settings, switched off.
+    pub fn ask() -> (bool, bool) {
+        let key = unsafe { CFString::wrap_under_get_rule(kAXTrustedCheckOptionPrompt) };
+        let options = CFDictionary::from_CFType_pairs(&[(key, CFBoolean::true_value())]);
+        let accessibility = unsafe { AXIsProcessTrustedWithOptions(options.as_concrete_TypeRef()) };
+        let screen = unsafe { CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() };
+        (accessibility, screen)
+    }
+}
+
 fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let open = MenuItemBuilder::with_id("open", "Open ClaudeDo").build(app)?;
     let quit_item = MenuItemBuilder::with_id("quit", "Quit ClaudeDo").build(app)?;
@@ -1651,28 +1682,22 @@ fn main() {
             // no place in the application switcher, only the one in the menu bar
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
-            // macOS: Claude needs Accessibility (mouse, keys, reading windows)
-            // and Screen Recording (pictures of the screen). Where either is
-            // missing, macOS's own prompts for them are shown once at the
-            // start, by the engine's helper, which macOS counts as ClaudeDo.
-            #[cfg(target_os = "macos")]
-            {
-                let helper = engine::own_folders(app.handle()).into_iter().map(|dir| dir.join("engine").join("bin").join("mac-helper")).find(|file| file.is_file());
-                if let Some(helper) = helper {
-                    std::thread::spawn(move || {
-                        let said = std::process::Command::new(&helper).arg("trusted").output();
-                        let missing = said.map(|out| !String::from_utf8_lossy(&out.stdout).contains("\"accessibility\":true") || !String::from_utf8_lossy(&out.stdout).contains("\"screen\":true")).unwrap_or(false);
-                        if missing {
-                            let _ = std::process::Command::new(&helper).arg("ask").output();
-                        }
-                    });
-                }
-            }
             let handle = app.handle().clone();
             let dir = app.path().app_data_dir()?;
             let store = Store::open(dir.clone());
             log::open(&dir);
             log::line(&format!("claudedo {} starts", app.package_info().version));
+            // macOS: Claude needs Accessibility (mouse, keys, reading windows)
+            // and Screen Recording (pictures of the screen). Where either is
+            // missing, macOS's own prompts for them are shown at the start.
+            // ClaudeDo asks itself, not through the engine's helper: then
+            // macOS lists ClaudeDo under both, also after it was taken off
+            // the list with −.
+            #[cfg(target_os = "macos")]
+            std::thread::spawn(|| {
+                let (accessibility, screen) = permissions::ask();
+                log::line(&format!("macos: accessibility {}, screen recording {}", if accessibility { "allowed" } else { "asked for" }, if screen { "allowed" } else { "asked for" }));
+            });
 
             let mut settings = store.settings();
             if settings.renewed() {
