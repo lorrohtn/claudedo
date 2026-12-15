@@ -11,7 +11,7 @@
 #      writes ~/.cargo and ~/.rustup as `cargo` and `rustup`
 #   5. leaves the DMG in release/ and says where
 #
-# Needs: Xcode command line tools, Rust (rustup), the Tauri CLI
+# Needs: Xcode command line tools, CMake, Rust (rustup), the Tauri CLI
 # (cargo install tauri-cli --version "^2"), Node.js 18.14+ and npm.
 #
 # The DMG is signed ad hoc, not with an Apple Developer ID: a Mac that
@@ -31,6 +31,7 @@ command -v cargo >/dev/null || { echo "Rust is not installed: brew install rustu
 cargo tauri --version >/dev/null 2>&1 || { echo "The Tauri CLI is missing: cargo install tauri-cli --version \"^2\" --locked"; exit 1; }
 command -v node >/dev/null || { echo "Node.js is not installed."; exit 1; }
 command -v swiftc >/dev/null || { echo "The Xcode command line tools are missing: xcode-select --install"; exit 1; }
+command -v cmake >/dev/null || { echo "CMake is missing (the speech recogniser is built with it): brew install cmake"; exit 1; }
 
 say "engine packages"
 (cd engine && npm ci --no-audit --no-fund)
@@ -49,6 +50,12 @@ else
   exit 1
 fi
 chmod 755 engine/bin/node
+# Homebrew's Node.js loads libraries of Homebrew (libuv, icu4c, ...), which
+# the Macs ClaudeDo goes to don't have: only those of macOS itself may be named.
+if otool -L engine/bin/node | tail -n +2 | grep -vE '^[[:space:]]*(/usr/lib/|/System/Library/)' >/dev/null; then
+  echo "This Node.js ($node_path) needs libraries outside macOS: install the official macOS installer from nodejs.org and put it first on the PATH."
+  exit 1
+fi
 
 say "speech model"
 model=src-tauri/voice/ggml-small.bin
@@ -61,7 +68,9 @@ fi
 say "building in a temporary copy"
 work="$(mktemp -d "${TMPDIR:-/tmp}/claudedo-build.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
-rsync -a --exclude .git --exclude src-tauri/target --exclude release "$root/" "$work/claudedo/"
+# (anchored with /: a folder named release deeper down, in node_modules, stays;
+# the helper is built again by build.rs in the copy)
+rsync -a --exclude .git --exclude /src-tauri/target --exclude /release --exclude /engine/bin/mac-helper "$root/" "$work/claudedo/"
 # One argument per field, split by the unit separator: a folder with a space
 # in its name stays one argument.
 sep=$'\x1f'

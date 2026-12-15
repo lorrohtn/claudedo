@@ -31,9 +31,9 @@ const ALLOWED = (process.env.CLAUDEDO_TOOLS || '').split(',').map((t) => t.trim(
 /** The longest side a picture of the screen gets, in pixels. */
 const LONGEST = 1456;
 
-const run = (file, args, { timeout = 20_000, input } = {}) =>
+const run = (file, args, { timeout = 20_000, input, env } = {}) =>
   new Promise((resolve) => {
-    const child = execFile(file, args, { timeout, maxBuffer: 32 * 1024 * 1024, encoding: 'utf8' }, (error, stdout, stderr) => {
+    const child = execFile(file, args, { timeout, maxBuffer: 32 * 1024 * 1024, encoding: 'utf8', env: env ?? process.env }, (error, stdout, stderr) => {
       resolve({ code: error ? (typeof error.code === 'number' ? error.code : 1) : 0, stdout: stdout ?? '', stderr: stderr ?? '', error });
     });
     if (input !== undefined) {
@@ -92,7 +92,19 @@ function numbers(value) {
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'claudedo-'));
 process.on('exit', () => fs.rmSync(tmp, { recursive: true, force: true }));
+// Claude Code ends this server with a signal, and on a signal Node leaves
+// without its 'exit' handlers: the folder, and a picture in it, would stay.
+for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(signal, () => process.exit(0));
 let shot = 0;
+
+/** The screens, for a look when there is more than one. */
+const screenList = () => screens.length > 1
+  ? `\nScreens (index: where it lies in these coordinates): ${screens.map((s) => {
+    const [x, y] = toPixels(s.x, s.y);
+    const [w, h] = toPixels(s.width, s.height);
+    return `${s.index}: at (${x}, ${y}), ${w}x${h}${s.main ? ' (main)' : ''}`;
+  }).join('; ')}. Look at another screen with display set to its index.`
+  : '';
 
 /** Take a picture of one screen, or of a region in picture pixels. */
 async function picture({ display, region } = {}) {
@@ -170,6 +182,10 @@ function aim(input) {
 
 // ---------------------------------------------------------------- the tools
 
+/** pbcopy and pbpaste read and write UTF-8 only when the locale says so, and
+ * ClaudeDo started from the Finder has no locale: é would become √©. */
+const UTF8 = { ...process.env, LC_ALL: 'en_US.UTF-8' };
+
 const text = (t) => ({ content: [{ type: 'text', text: String(t) }] });
 const pause = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -185,7 +201,7 @@ const TOOLS = {
     },
     async run(input) {
       const p = await picture(input);
-      const note = `Screen picture ${p.w}x${p.h} px, its top-left corner is at (${p.ox}, ${p.oy}) in the coordinates the other tools use.`;
+      const note = `Screen picture ${p.w}x${p.h} px, its top-left corner is at (${p.ox}, ${p.oy}) in the coordinates the other tools use.${screenList()}`;
       return { content: [{ type: 'image', data: p.data, mimeType: p.mime }, { type: 'text', text: note }] };
     },
   },
@@ -264,7 +280,9 @@ const TOOLS = {
     async run(input) {
       const at = aim(input);
       if (!at) throw new Error('Give loc [x, y] or a label.');
-      await helper('click', at[0], at[1], input.button ?? 'left', input.clicks ?? 1);
+      // at most a triple click: a helper stopped halfway would leave a button down
+      const clicks = Math.max(0, Math.min(3, Math.trunc(Number(input.clicks ?? 1)) || 0));
+      await helper('click', at[0], at[1], input.button ?? 'left', clicks);
       return text('Clicked.');
     },
   },
@@ -332,10 +350,10 @@ const TOOLS = {
     },
     async run(input) {
       if (input.mode === 'set') {
-        await run('/usr/bin/pbcopy', [], { input: String(input.text ?? '') });
+        await run('/usr/bin/pbcopy', [], { input: String(input.text ?? ''), env: UTF8 });
         return text('The text is on the clipboard.');
       }
-      const got = await run('/usr/bin/pbpaste', []);
+      const got = await run('/usr/bin/pbpaste', [], { env: UTF8 });
       return text(got.stdout.slice(0, 8000));
     },
   },
@@ -435,7 +453,8 @@ const TOOLS = {
     },
     async run(input) {
       if (input.mode === 'kill') {
-        const done = input.pid ? await run('/bin/kill', [String(input.pid)]) : await run('/usr/bin/pkill', ['-x', String(input.name ?? '')]);
+        // pkill reads a name as a pattern, and ".*" is every program of the user: the name is meant as it is written
+        const done = input.pid ? await run('/bin/kill', [String(input.pid)]) : await run('/usr/bin/pkill', ['-x', String(input.name ?? '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')]);
         return { ...text(done.code === 0 ? 'Ended.' : `Not ended: ${done.stderr.trim()}`), isError: done.code !== 0 };
       }
       const done = await run('/bin/ps', ['-axo', 'pid,pcpu,rss,comm']);

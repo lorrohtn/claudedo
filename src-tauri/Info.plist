@@ -4,7 +4,7 @@
 <dict>
 	<!-- macOS only: merged by Tauri into ClaudeDo.app's own Info.plist -->
 	<key>NSMicrophoneUsageDescription</key>
-	<string>ClaudeDo listens only while you hold the microphone key, and turns what you say into text on this Mac.</string>
+	<string>ClaudeDo listens only while you record with the microphone button or key, and turns what you say into text on this Mac.</string>
 	<key>NSAppleEventsUsageDescription</key>
 	<string>ClaudeDo opens Terminal for the Claude Code sign-in, and Claude may control apps when you allow it.</string>
 	<key>LSUIElement</key>

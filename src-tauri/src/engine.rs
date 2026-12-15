@@ -534,14 +534,32 @@ pub fn sign_in(app: &AppHandle, again: bool) -> Result<(), String> {
     #[cfg(not(windows))]
     let mut child = {
         let quote = |text: &str| format!("'{}'", text.replace('\'', "'\\''"));
-        let mut line = String::from("unset");
+        // /usr/bin/env, not `unset` and `NAME=value`: Terminal runs this in the
+        // user's own shell, and fish and tcsh know neither
+        let mut line = String::from("/usr/bin/env");
         for key in KEYS_LEFT_OUT {
-            line.push(' ');
+            line.push_str(" -u ");
             line.push_str(key);
         }
-        line.push_str(&format!("; CLAUDE_CONFIG_DIR={} {} auth login; exit", quote(&config.to_string_lossy()), quote(&claude.to_string_lossy())));
-        let script = format!("tell application \"Terminal\"\nactivate\nset t to do script {}\nrepeat while busy of t\ndelay 1\nend repeat\nend tell", serde_json::to_string(&line).unwrap_or_default());
-        Command::new("/usr/bin/osascript").arg("-e").arg(script).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|e| format!("Terminal could not be opened for Claude Code's sign-in: {e}"))?
+        line.push_str(&format!(" CLAUDE_CONFIG_DIR={} {} auth login; exit", quote(&config.to_string_lossy()), quote(&claude.to_string_lossy())));
+        // "opened" once the tab is there. A tab still starting its shell is not
+        // busy yet, so it gets ten seconds to become busy before the wait.
+        let script = format!("tell application \"Terminal\"\nactivate\nset t to do script {}\nlog \"opened\"\nrepeat 20 times\nif busy of t then exit repeat\ndelay 0.5\nend repeat\nrepeat while busy of t\ndelay 1\nend repeat\nend tell", serde_json::to_string(&line).unwrap_or_default());
+        let mut child = Command::new("/usr/bin/osascript").arg("-e").arg(script).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().map_err(|e| format!("Terminal could not be opened for Claude Code's sign-in: {e}"))?;
+        let mut said = lines(child.stderr.take().ok_or("Terminal could not be opened for Claude Code's sign-in.")?);
+        let first = said.next().unwrap_or_default();
+        if first != "opened" {
+            let _ = child.wait();
+            log::line(&format!("engine: terminal for the sign-in did not open: {}", clip(&first, 200)));
+            return Err(if first.contains("-1743") {
+                "ClaudeDo may not open Terminal. Allow it in System Settings, Privacy & Security, Automation: turn on Terminal under ClaudeDo. Then choose Sign in again.".into()
+            } else {
+                format!("Terminal could not be opened for Claude Code's sign-in: {}", clip(&first, 200))
+            });
+        }
+        // what osascript says later is read and left, so it never waits on a full pipe
+        std::thread::spawn(move || said.for_each(drop));
+        child
     };
     log::line("engine: claude code's sign-in was opened");
     let app = app.clone();
@@ -652,8 +670,25 @@ impl Live {
             job.end();
             // the helper once more by name, in case Windows kept it out of the job
             let _ = child.kill();
+            #[cfg(not(windows))]
+            {
+                drop(job);
+                reap(child);
+            }
         }
     }
+}
+
+/// macOS: a helper that was ended is waited for, on a thread of its own, or
+/// it stays behind as a zombie until ClaudeDo quits, one for every task and
+/// every start ahead. Only once its `Job` is gone: from the wait on, its
+/// number may go to another process, and a group with that number is not
+/// ours to end.
+#[cfg(not(windows))]
+fn reap(mut child: Child) {
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
 }
 
 /// Where the thread that reads a helper's lines finds the run they are for.
@@ -700,6 +735,12 @@ impl Helper {
     fn end(mut self) {
         self.job.end();
         let _ = self.child.kill();
+        #[cfg(not(windows))]
+        {
+            let Self { job, child, .. } = self;
+            drop(job);
+            reap(child);
+        }
     }
 }
 
@@ -831,6 +872,11 @@ impl Engine {
                 if let Some((before, mut helper)) = live.family.replace((job, child)) {
                     before.end();
                     let _ = helper.kill();
+                    #[cfg(not(windows))]
+                    {
+                        drop(before);
+                        reap(helper);
+                    }
                 }
                 Ok(())
             }
@@ -941,6 +987,11 @@ fn for_mac(rules: &str) -> String {
         .replace("PowerShell (run a command)", "PowerShell (run a command; on this Mac it is the zsh shell, so use macOS commands, not PowerShell)")
         .replace("no registry, ", "")
         .replace("Windows Hello", "Touch ID")
+        // a Mac never takes a session out of full screen or refuses the keys
+        // in one, and holds every look back the same half second (guard.rs,
+        // `front`)
+        .replace(", or the mouse and the keyboard in a Remote Desktop session it could not take out of full screen", "")
+        .replace("a good half second, and a full second when a Remote Desktop window is in front.", "a good half second.")
 }
 
 fn system_rules(switches: Tools, screens: usize, watch: bool, own: &str) -> String {
@@ -1133,7 +1184,10 @@ fn plain(code: &str, message: &str, who: Option<&str>) -> String {
         "rate_limit" => format!("{account} has reached its limit for now.{said} Try again when the limit resets, or switch accounts in the settings."),
         "overloaded" | "server_error" => "Claude's servers could not take the task just now. Try again in a moment.".into(),
         "model_not_found" => "Your account does not offer the model that is picked in the settings. Pick another one.".into(),
+        #[cfg(windows)]
         "engine_failed" => "Windows-MCP, the part that sees the screen and uses the mouse, did not start. The log in ClaudeDo's folder says why.".into(),
+        #[cfg(not(windows))]
+        "engine_failed" => "ClaudeDo's eyes and mouse for macOS (mac-mcp), the part that sees the screen and uses the mouse, did not start. The log in ClaudeDo's folder says why.".into(),
         "sdk_missing" => "The Claude Agent SDK is not installed in ClaudeDo's engine folder.".into(),
         "error_max_turns" => "Claude stopped by itself: this task took more steps than one task may take.".into(),
         "error_during_execution" => "Claude's side ran into an error and ended the task. The log in ClaudeDo's folder says more.".into(),
@@ -2363,6 +2417,9 @@ mod tests {
             assert!(!rules.contains("Windows Hello"));
             assert!(!rules.contains("smart sizing"));
             assert!(!rules.contains("The Windows key cannot be held"));
+            assert!(!rules.contains("full screen"));
+            assert!(!rules.contains("a full second"));
+            assert!(rules.contains("Some actions ClaudeDo refuses for good: a tool the user switched off. Do not"));
         }
         assert!(none.contains("open Spotlight with press_keys cmd+space"));
         assert!(all.contains("on this Mac it is the zsh shell"));

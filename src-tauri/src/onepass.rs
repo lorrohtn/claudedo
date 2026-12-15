@@ -906,7 +906,9 @@ pub fn install() -> Result<bool, String> {
     // Terminal runs the command; a note next to this program says when it is over
     let done = std::env::temp_dir().join(format!("claudedo-1password-cli-{}.done", std::process::id()));
     let _ = std::fs::remove_file(&done);
-    let script = format!("{} install --cask 1password-cli; echo $? > {}", shell_quoted(&brew.display().to_string()), shell_quoted(&done.display().to_string()));
+    // through sh: the user's own shell in Terminal may not know $? (fish)
+    let command = format!("{} install --cask 1password-cli; echo $? > {}", shell_quoted(&brew.display().to_string()), shell_quoted(&done.display().to_string()));
+    let script = format!("/bin/sh -c {}", shell_quoted(&command));
     let tell = format!("tell application \"Terminal\"\nactivate\ndo script {}\nend tell", applescript_quoted(&script));
     let started = Command::new("/usr/bin/osascript")
         .args(["-e", &tell])

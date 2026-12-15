@@ -1162,10 +1162,15 @@ mod imp {
     /// Claude is about to press Esc itself. That one must reach the program it is
     /// meant for and must not count as the user's stop, so ClaudeDo lets go of the
     /// key until `resume_stop`, and for `at_most` at the longest.
+    ///
+    /// keys.rs calls this before every one of a series of Esc presses. When
+    /// the key is let go already, the clock starts over from now: the clock
+    /// of the first press would otherwise take Esc back in the middle of a
+    /// long series, and a later press of Claude's would be heard as the stop.
     pub fn pause_stop(at_most: Duration) {
         if ESC_OWNER.load(Ordering::SeqCst) == FOR_RUN {
             ask(move |app, keys| {
-                if keys.esc.wanted && keys.esc.held {
+                if keys.esc.wanted && (keys.esc.held || keys.esc.clock.is_some()) {
                     keys.release_esc(app);
                     let clock = keys.clock();
                     keys.esc.clock = Some(clock);

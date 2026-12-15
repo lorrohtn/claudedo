@@ -17,6 +17,24 @@ export function h(spec, props, ...kids) {
   return el;
 }
 
+/** ClaudeDo runs on a Mac. */
+export const MAC = /Mac/.test(navigator.platform || navigator.userAgent);
+
+/**
+ * One key as the settings keep it ("Win", "Alt", "K"), by the name it has on
+ * this keyboard: on a Mac the Windows key is Cmd and Alt is Option. The
+ * settings keep the Windows names on both, which the program reads on both.
+ */
+export function keyName(key) {
+  if (!MAC) return key;
+  if (/^win$/i.test(key)) return 'Cmd';
+  if (/^alt$/i.test(key)) return 'Option';
+  return key;
+}
+
+/** Keys as the settings keep them ("Ctrl+Win+K"), as they are called on this keyboard. */
+export const keysName = (keys) => String(keys || '').split('+').map(keyName).join('+');
+
 const SVG = 'http://www.w3.org/2000/svg';
 
 /** svg('path', { d: 'M0 0h1v1z' }) */

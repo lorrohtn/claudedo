@@ -229,17 +229,43 @@ fn line_of_plist(xml: &str) -> Option<String> {
 /// The line of ClaudeDo's LaunchAgent. None: there is none.
 #[cfg(target_os = "macos")]
 fn read() -> Result<Option<String>, String> {
-    let file = agent_file()?;
-    match std::fs::read(&file) {
+    read_agent(&agent_file()?)
+}
+
+#[cfg(target_os = "macos")]
+fn read_agent(file: &std::path::Path) -> Result<Option<String>, String> {
+    match std::fs::read(file) {
         Ok(bytes) => {
             let text = String::from_utf8_lossy(&bytes);
+            // a file another tool wrote over in binary (`defaults write` does
+            // that) is read as XML through plutil, the way launchd still reads it
+            let line = line_of_plist(&text).or_else(|| {
+                let out = std::process::Command::new("/usr/bin/plutil").args(["-convert", "xml1", "-o", "-", "--"]).arg(file).output().ok()?;
+                out.status.success().then(|| line_of_plist(&String::from_utf8_lossy(&out.stdout))).flatten()
+            });
             // a file that is there but cannot be read as a list of arguments
             // is something else under ClaudeDo's name
-            Ok(Some(line_of_plist(&text).unwrap_or_else(|| file.display().to_string())))
+            Ok(Some(line.unwrap_or_else(|| file.display().to_string())))
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(format!("The login items of this Mac could not be read: {e}")),
     }
+}
+
+/// This program runs from a place that does not stay: a disk image that is
+/// mounted (read-only, gone once ejected), or the read-only copy macOS makes
+/// of an app opened where it was downloaded (App Translocation, a new random
+/// folder at every start). A LaunchAgent for such a place starts nothing.
+#[cfg(target_os = "macos")]
+fn passing_place(program: &std::path::Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    if program.to_string_lossy().contains("/AppTranslocation/") {
+        return true;
+    }
+    let Ok(path) = std::ffi::CString::new(program.as_os_str().as_bytes()) else { return false };
+    let mut found: libc::statfs = unsafe { std::mem::zeroed() };
+    let asked = unsafe { libc::statfs(path.as_ptr(), &mut found) };
+    asked == 0 && found.f_flags & libc::MNT_RDONLY as u32 != 0
 }
 
 /// Flip the switch. On: the LaunchAgent for this program, over whatever is
@@ -249,6 +275,9 @@ pub(crate) fn set(on: bool) -> Result<Autostart, String> {
     let file = agent_file()?;
     if on {
         let program = std::env::current_exe().map_err(|e| format!("ClaudeDo could not find out where it is itself: {e}"))?;
+        if passing_place(&program) {
+            return Err("ClaudeDo runs from a disk image or from where it was downloaded, and macOS takes that place away again, so it could not open at login. Move ClaudeDo to the Applications folder, open it from there and switch this on again.".into());
+        }
         if let Some(folder) = file.parent() {
             std::fs::create_dir_all(folder).map_err(|e| format!("macOS did not take ClaudeDo into its login items: {e}"))?;
         }
@@ -321,5 +350,37 @@ mod tests {
         assert_eq!(weigh(Some(other.clone()), &line_for(program)), Autostart { on: false, elsewhere: Some(other) });
         // a file without arguments that can be read gives no line
         assert_eq!(line_of_plist("bplist00garbage"), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_launch_agent_another_tool_wrote_in_binary_still_reads_back() {
+        let dir = std::env::temp_dir().join(format!("claudedo-agent-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("com.claudedo.app.plist");
+        let program = "/Applications/Claude & <Do> \"x\" 'y'.app/Contents/MacOS/claudedo";
+        std::fs::write(&file, plist_for("com.claudedo.app", program)).unwrap();
+        assert_eq!(read_agent(&file).unwrap(), Some(line_for(program)));
+        // `defaults write` and `plutil -convert binary1` leave a binary property list
+        let done = std::process::Command::new("/usr/bin/plutil").args(["-convert", "binary1"]).arg(&file).status().unwrap();
+        assert!(done.success() && std::fs::read(&file).unwrap().starts_with(b"bplist00"));
+        assert_eq!(read_agent(&file).unwrap(), Some(line_for(program)));
+        // a file that is not a property list at all is something else under ClaudeDo's name
+        std::fs::write(&file, "bplist00garbage").unwrap();
+        assert_eq!(read_agent(&file).unwrap(), Some(file.display().to_string()));
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(read_agent(&file).unwrap(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_place_macos_takes_away_again_is_noticed() {
+        // the system volume is read-only, as a mounted disk image is
+        assert!(passing_place(std::path::Path::new("/bin/ls")));
+        assert!(passing_place(std::path::Path::new("/private/var/folders/xy/abc/T/AppTranslocation/1234-5678/d/ClaudeDo.app/Contents/MacOS/claudedo")));
+        // where the tests themselves run stays
+        assert!(!passing_place(&std::env::current_exe().unwrap()));
     }
 }

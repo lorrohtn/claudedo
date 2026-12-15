@@ -13,7 +13,8 @@
     "shortDescription": "A small Claude window for this Mac",
     "macOS": {
       "minimumSystemVersion": "13.5",
-      "signingIdentity": "-"
+      "signingIdentity": "-",
+      "hardenedRuntime": false
     }
   }
 }

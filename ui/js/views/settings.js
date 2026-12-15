@@ -1,4 +1,4 @@
-import { h } from '../dom.js';
+import { h, keyName } from '../dom.js';
 import { spoken, spokenChoices } from '../voice.js';
 import { THEMES, theme } from '../themes.js';
 
@@ -33,7 +33,7 @@ const EXTRAS = [
   ['system', MAC ? 'End processes' : 'Change registry, end processes'],
 ];
 const ABOUT_WEB = 'Search the web: Claude looks things up by itself, as it does in the Claude app. '
-  + 'The search runs at Anthropic, so what Claude searches for goes there. Nothing on this PC is touched by it.';
+  + `The search runs at Anthropic, so what Claude searches for goes there. Nothing on this ${MAC ? 'Mac' : 'PC'} is touched by it.`;
 
 const MODIFIERS = ['Control', 'Alt', 'Shift', 'Meta'];
 const NAMED = {
@@ -45,13 +45,14 @@ const ALONE = ['Home', 'End', 'Insert', 'PageUp', 'PageDown'];
 const NOT_A_HOTKEY = MAC ? 'Use Cmd, Ctrl, Option or Shift together with a key. On their own only Home, End, Insert, Page Up and Page Down can be the hotkey.' : 'Use Ctrl, Alt or Win together with a key. On their own only Home, End, Insert, Page Up and Page Down can be the hotkey.';
 
 const TEST = 'Test the Esc key';
-const ABOUT_TEST = 'Some windows keep the keyboard to themselves, a Remote Desktop in full screen for one. '
+const ABOUT_TEST = MAC ? 'Some windows may keep the keyboard to themselves. '
+  + 'The test listens for 10 seconds, so you can press Esc in the window Claude is going to work in.' : 'Some windows keep the keyboard to themselves, a Remote Desktop in full screen for one. '
   + 'ClaudeDo takes Remote Desktop out of full screen while Claude works, and puts it back after. '
   + 'The test listens for 10 seconds, so you can press Esc in the window Claude is going to work in.';
 const ABOUT_CLAUDE = 'Claude works through Claude Code, with a Claude sign-in that is ClaudeDo\'s own: the Claude app and Claude Code in a terminal keep theirs. '
   + 'ClaudeDo itself makes no connection to the internet.';
 const SIGNING_IN = MAC ? 'Claude Code opened its sign-in in Terminal. Finish it there and in your browser. This list is read again when that window closes.' : 'Claude Code opened its sign-in in a console window. Finish it there and in your browser. This list is read again when that window closes.';
-const SWITCHING = 'ClaudeDo signed out, and Claude Code opened its sign-in in a console window. '
+const SWITCHING = (MAC ? 'ClaudeDo signed out, and Claude Code opened its sign-in in Terminal. ' : 'ClaudeDo signed out, and Claude Code opened its sign-in in a console window. ')
   + 'Your browser signs in with the account claude.ai has open there: check that it is the one you want before you approve. '
   + 'This list is read again when that window closes.';
 // Claude Code's word for a subscription, as people know it
@@ -81,7 +82,7 @@ const ABOUT_WATCH = 'While Claude waits for something that takes long, such as a
   + 'Off: no pictures, and a wait takes as long as Claude asked for.';
 const ABOUT_TALKING = 'The microphone button next to Send, or the microphone key under Keys, writes down what you say, so you can talk instead of type. '
   + 'What you say appears in grey while you talk, and turns white when you are done. '
-  + 'ClaudeDo does that on this PC: the microphone is open only while you record, and the sound is never saved or sent. '
+  + `ClaudeDo does that on this ${MAC ? 'Mac' : 'PC'}: the microphone is open only while you record, and the sound is never saved or sent. `
   + 'Pick the language you talk in. Auto tells it by ear, which takes a little longer.';
 const ABOUT_COLOUR = 'The window, the title, the background and the line around the screen while Claude works all take this colour, in ten tones of it.';
 const ABOUT_AUTO_SEND = 'On: when you end talking with the microphone button, the microphone key or Enter, '
@@ -362,9 +363,11 @@ export function settingsView(ctx) {
         onclick: () => setAutostart(!on),
       }, MAC ? 'Open at login' : 'Start with Windows', h('span.switch__track', { 'aria-hidden': 'true' })),
       autostart?.elsewhere ? [
-        h('p.hint.hint--bad.path', null, `Windows now starts something else under ClaudeDo's name when you sign in: ${autostart.elsewhere}`),
+        h('p.hint.hint--bad.path', null, MAC
+          ? `macOS now starts something else under ClaudeDo's name when you log in: ${autostart.elsewhere}`
+          : `Windows now starts something else under ClaudeDo's name when you sign in: ${autostart.elsewhere}`),
         h('div.actions', null,
-          h('button.btn', { type: 'button', disabled: still, 'data-key': 'autostart-clear', onclick: () => setAutostart(false) }, 'Remove that line')),
+          h('button.btn', { type: 'button', disabled: still, 'data-key': 'autostart-clear', onclick: () => setAutostart(false) }, MAC ? 'Remove it' : 'Remove that line')),
       ] : null,
       startupProblem,
       h('p.hint', null, START_WITH_WINDOWS),
@@ -437,7 +440,7 @@ export function settingsView(ctx) {
     let listening = false;
     const show = () => {
       const now = settings[field] || '';
-      const keys = now ? now.split('+') : [];
+      const keys = now ? now.split('+').map(keyName) : [];
       const isTaken = !listening && taken();
       button.classList.toggle('keys--listening', listening);
       button.setAttribute('aria-label', listening ? 'Press the new keys' : keys.length ? `${name} ${keys.join(' plus ')}. Change it.` : `${name}: none. Pick one.`);
@@ -454,7 +457,13 @@ export function settingsView(ctx) {
     };
     const end = () => { listening = false; show(); };
 
-    button.addEventListener('click', () => { listening = true; problem.textContent = ''; show(); });
+    button.addEventListener('click', () => {
+      listening = true;
+      problem.textContent = '';
+      show();
+      // WebKit on a Mac gives a clicked button no focus, so its keydown would never come
+      button.focus();
+    });
     button.addEventListener('blur', () => { if (listening) end(); });
     button.addEventListener('keydown', (event) => {
       if (!listening || event.key === 'Tab') return;

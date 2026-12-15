@@ -718,8 +718,8 @@ pub fn type_guarded(hands: &Hands, text: &str, enter: bool, gate: &Gate) -> Type
 }
 
 /// Press one key or key combination, in the spelling `spell` gives. `ready`
-/// is given when the key is Esc itself: it is called just before the press,
-/// and lets go of the Esc key ClaudeDo listens for.
+/// is given when the key is Esc itself: it is called just before each of the
+/// `times` presses, and lets go of the Esc key ClaudeDo listens for.
 #[cfg(target_os = "macos")]
 pub fn press(hands: &Hands, spelled: &str, ready: Option<&dyn Fn()>) -> Typed {
     mac::press(hands, spelled, ready)
@@ -972,8 +972,10 @@ mod mac {
 
     /// Press one combination: the keys to hold go down, the key goes down
     /// and up, and the held keys come up again, also when something on the
-    /// way did not go out.
-    fn combination(source: &CGEventSource, held: u8, found: &Found) -> bool {
+    /// way did not go out. The run's name tag is looked at once more right
+    /// before the key: after the stop the key itself does not go out, only
+    /// the held keys come up again. Says All, Stopped or Refused(0).
+    fn combination(source: &CGEventSource, held: u8, found: &Found, alive: &dyn Fn() -> bool) -> Typed {
         let (code, shift) = found.code.unwrap_or((0, false));
         // A key pressed on its own goes out as the character it is, whatever
         // the keyboard layout. Held together with other keys it is the key
@@ -996,7 +998,9 @@ mod mac {
                 std::thread::sleep(STEP);
             }
         }
-        if ok {
+        // the stop may have come while the held keys went down
+        let stopped = ok && !alive();
+        if ok && !stopped {
             ok = tap(source, code, flags | found.extra, character);
         }
         for (modifier, flag) in down.into_iter().rev() {
@@ -1004,7 +1008,13 @@ mod mac {
             flags.remove(flag);
             ok &= post_key(source, modifier, false, flags, None);
         }
-        ok
+        if stopped {
+            Typed::Stopped
+        } else if ok {
+            Typed::All
+        } else {
+            Typed::Refused(0)
+        }
     }
 
     /// Does macOS let ClaudeDo press keys? When not, the log says so and Claude gets why.
@@ -1084,16 +1094,22 @@ mod mac {
         let Some(source) = source() else {
             return Typed::Failed("macOS did not let ClaudeDo make key presses, so nothing was pressed.".into());
         };
-        if let Some(ready) = ready {
-            // Claude's own Esc: ClaudeDo lets go of the Esc key it listens for first
-            ready();
-        }
         for (done, (held, found)) in presses.iter().enumerate() {
             if !alive() {
                 return Typed::Stopped;
             }
-            if !combination(&source, *held, found) {
-                return Typed::Refused(done);
+            if let Some(ready) = ready {
+                // Claude's own Esc: ClaudeDo lets go of the Esc key it listens
+                // for first. Before each press: the stop takes the key back by
+                // itself after a while (hotkeys.rs), and many presses with
+                // held keys, or sleeps a busy Mac makes longer, can outlast
+                // that; a press after it would be heard as the user's stop.
+                ready();
+            }
+            match combination(&source, *held, found, &alive) {
+                Typed::All => {}
+                Typed::Stopped => return Typed::Stopped,
+                _ => return Typed::Refused(done),
             }
             std::thread::sleep(PAUSE);
         }

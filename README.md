@@ -232,7 +232,9 @@ xattr -dr com.apple.quarantine /Applications/ClaudeDo.app
 
 Then allow ClaudeDo under **Accessibility** and **Screen & System Audio Recording** in Privacy & Security, when it asks, and sign in under Settings, Sign in. Node.js comes inside the app. <kbd>Home</kbd> and <kbd>End</kbd> are <kbd>fn</kbd>+<kbd>←</kbd> and <kbd>fn</kbd>+<kbd>→</kbd> on a Mac keyboard.
 
-**Build the download.** With the Xcode command line tools, Rust, the Tauri CLI and Node.js installed, and the speech model in `src-tauri/voice/`:
+After installing a newer version, macOS no longer recognises it as the ClaudeDo it gave those permissions to, even where the switches still show on: remove ClaudeDo with **−** under Accessibility and Screen & System Audio Recording, and allow it again.
+
+**Build the download.** With the Xcode command line tools, CMake (`brew install cmake`), Rust, the Tauri CLI and Node.js from the official installer of nodejs.org (it goes into the app; Homebrew's needs libraries of Homebrew) installed, and the speech model in `src-tauri/voice/`:
 
 ```bash
 tools/mac-dist.sh

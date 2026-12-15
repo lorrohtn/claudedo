@@ -124,6 +124,15 @@ const words = (error) => String(error?.message ?? error ?? '').slice(0, 300);
 /** How long Windows-MCP gets to come up before the task is given up, in milliseconds. */
 const ENGINE_WAIT = 120_000;
 
+/** The engine's name in the log: Windows-MCP on Windows, ClaudeDo's own mac-mcp on a Mac. */
+const ENGINE_NAME = process.platform === 'win32' ? 'windows-mcp' : 'mac-mcp';
+
+/** What press_keys says it takes. A Mac holds cmd like any other key, and cmd on its own is Spotlight. */
+const PRESS_KEYS =
+  process.platform === 'darwin'
+    ? 'Have ClaudeDo press one key, or one key while others are held down. Keys: enter, tab, esc, space, backspace, delete, home, end, pageup, pagedown, up, down, left, right, f1 to f16, plus, minus, or a single character. Put cmd, ctrl, alt (option) and shift in front, joined by +: cmd+c, cmd+tab, cmd+shift+4, alt+left, shift+tab. cmd on its own opens Spotlight.'
+    : 'Have ClaudeDo press one key, or one key while others are held down. Keys: enter, tab, esc, space, backspace, delete, insert, home, end, pageup, pagedown, up, down, left, right, f1 to f16, plus, minus, or a single character. Put ctrl, alt and shift in front, joined by +: ctrl+c, alt+f4, shift+tab, ctrl+shift+esc. win on its own opens the Start menu; the Windows key cannot be held together with another key.';
+
 /**
  * The tools of Claude Code itself that ClaudeDo may ask for: the web search
  * and no other. The search is run on Anthropic's side and touches nothing on
@@ -185,7 +194,7 @@ async function run(job) {
       ),
       tool(
         'press_keys',
-        'Have ClaudeDo press one key, or one key while others are held down. Keys: enter, tab, esc, space, backspace, delete, insert, home, end, pageup, pagedown, up, down, left, right, f1 to f16, plus, minus, or a single character. Put ctrl, alt and shift in front, joined by +: ctrl+c, alt+f4, shift+tab, ctrl+shift+esc. win on its own opens the Start menu; the Windows key cannot be held together with another key.',
+        PRESS_KEYS,
         {
           keys: z.string().describe('The key or the combination, such as enter or ctrl+c'),
           times: z.number().int().min(1).max(50).optional().describe('How many times to press it; once when left out'),
@@ -344,14 +353,14 @@ async function run(job) {
         // Claude Code does not answer yet, or it is gone; the loop below hears the second
       }
       if (windows?.status === 'connected') {
-        note(`windows-mcp is up after ${Math.round((Date.now() - since) / 100) / 10} s`);
+        note(`${ENGINE_NAME} is up after ${Math.round((Date.now() - since) / 100) / 10} s`);
         return null;
       }
       if (windows && windows.status !== 'pending') {
-        return `windows-mcp is ${windows.status}${windows.error ? `: ${windows.error}` : ''}`;
+        return `${ENGINE_NAME} is ${windows.status}${windows.error ? `: ${windows.error}` : ''}`;
       }
       if (Date.now() - since > ENGINE_WAIT) {
-        return 'windows-mcp was not up in time';
+        return `${ENGINE_NAME} was not up in time`;
       }
       await pause(300);
     }
@@ -388,7 +397,7 @@ async function run(job) {
         const windows = servers.find((server) => server.name === 'windows');
         if (windows?.status === 'failed') {
           // without eyes and hands there is no task to do
-          failure = { code: 'engine_failed', message: 'windows-mcp did not start' };
+          failure = { code: 'engine_failed', message: `${ENGINE_NAME} did not start` };
           break;
         }
       } else if (message.type === 'assistant' && !message.parent_tool_use_id) {

@@ -910,7 +910,17 @@ fn screen_scale(win: &WebviewWindow, bounds: Bounds) -> Option<f64> {
     monitors
         .iter()
         .find(|monitor| {
-            let (at, size) = (monitor.position(), monitor.size());
+            let (at, size) = (*monitor.position(), *monitor.size());
+            // On macOS the bounds are kept in points (`remember_bounds`), and
+            // so is the place of a screen: its pixels are that screen's
+            // points times its own scale, so the pixels of two screens with
+            // another scale overlap and say nothing about where a window is.
+            #[cfg(target_os = "macos")]
+            let (at, size) = {
+                let scale = monitor.scale_factor();
+                let (at, size) = (at.to_logical::<f64>(scale), size.to_logical::<f64>(scale));
+                (PhysicalPosition::new(at.x.round() as i32, at.y.round() as i32), tauri::PhysicalSize::new(size.width.round() as u32, size.height.round() as u32))
+            };
             x >= at.x && x < at.x + size.width as i32 && y >= at.y && y < at.y + size.height as i32
         })
         .map(|monitor| monitor.scale_factor())
@@ -929,6 +939,8 @@ fn unscaled(pixels: u32, scale: f64) -> f64 {
 /// the same, except for a window that was moved to a screen with another
 /// scale while Windows has not made it larger or smaller yet: it does that
 /// at a moment of its own, and keeps the unscaled size when it does.
+// on macOS the bounds are kept in points, and only the tests ask this there
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn on_screen(inner: (u32, u32), now: f64, screen: f64) -> (u32, u32) {
     let scaled = |pixels: u32| (unscaled(pixels, now) * screen).round().max(1.0) as u32;
     (scaled(inner.0), scaled(inner.1))
@@ -956,6 +968,17 @@ fn restore_bounds(win: &WebviewWindow, bounds: Bounds) -> Option<f64> {
         log::line("window: the place it last stood in is on no screen now, so it opens in the middle");
         return None;
     };
+    // On macOS the bounds are points (`remember_bounds`). A place in pixels
+    // would be turned into points by the scale of the screen the new window
+    // was made on, not by that of the screen it goes to, and could put the
+    // window beside every screen.
+    if cfg!(target_os = "macos") {
+        let _ = win.set_position(tauri::LogicalPosition::new(bounds.x, bounds.y));
+        let _ = win.set_size(LogicalSize::new(f64::from(bounds.width), f64::from(bounds.height)));
+        log::line(&format!("window: put back at {},{} as {} x {} points, on a screen scaled {:.0}%", bounds.x, bounds.y, bounds.width, bounds.height, scale * 100.0));
+        // what `settle_bounds` compares and sets again is points as well: one to a point
+        return Some(1.0);
+    }
     let _ = win.set_position(PhysicalPosition::new(bounds.x, bounds.y));
     let _ = win.set_size(LogicalSize::new(unscaled(bounds.width, scale), unscaled(bounds.height, scale)));
     log::line(&format!("window: put back at {},{} as {} x {}, on a screen scaled {:.0}%", bounds.x, bounds.y, bounds.width, bounds.height, scale * 100.0));
@@ -1055,13 +1078,25 @@ fn build_window(app: &AppHandle, bounds: Option<Bounds>) -> tauri::Result<Webvie
 /// a window that was never shown since the start is one.
 fn remember_bounds(app: &AppHandle, win: &WebviewWindow) {
     let (Ok(at), Ok(size)) = (win.outer_position(), win.inner_size()) else { return };
+    #[cfg(not(target_os = "macos"))]
     let seen = Bounds { x: at.x, y: at.y, width: size.width, height: size.height };
     let now = win.scale_factor().ok().filter(|now| now.is_finite() && *now > 0.0);
+    #[cfg(not(target_os = "macos"))]
     let (width, height) = match (now, screen_scale(win, seen)) {
         (Some(now), Some(screen)) => on_screen((size.width, size.height), now, screen),
         _ => (size.width, size.height),
     };
+    #[cfg(not(target_os = "macos"))]
     let bounds = Bounds { width, height, ..seen };
+    // On macOS in points, the measure macOS places windows in: the pixels the
+    // windowing library gives are the window's points times the scale of the
+    // screen it is on, and mean another place on a screen with another scale.
+    #[cfg(target_os = "macos")]
+    let bounds = {
+        let Some(now) = now else { return };
+        let (at, size) = (at.to_logical::<f64>(now), size.to_logical::<f64>(now));
+        Bounds { x: at.x.round() as i32, y: at.y.round() as i32, width: size.width.round() as u32, height: size.height.round() as u32 }
+    };
     let shared = app.state::<Shared>();
     let Ok(mut settings) = shared.settings.lock() else { return };
     if settings.window != Some(bounds) {
@@ -1417,6 +1452,16 @@ pub(crate) fn mic_key(app: &AppHandle) {
     emit(app, json!({ "type": "mic" }));
 }
 
+/// ClaudeDo was started a second time: the window of the first comes up. On
+/// macOS the plugin that hears of it calls on a thread of its own, and the
+/// window and AppKit (`glass`, `out_of_pictures`) are the main thread's work.
+fn second_start(app: &AppHandle) {
+    #[cfg(not(target_os = "macos"))]
+    show(app);
+    #[cfg(target_os = "macos")]
+    on_main(app, show);
+}
+
 #[tauri::command]
 fn hide_window(app: AppHandle) {
     hide(&app);
@@ -1478,6 +1523,24 @@ fn quit_app(app: AppHandle) {
     quit(&app);
 }
 
+/// The menu bar draws a picture that is taller than itself as tall as it is
+/// (22 points), and the 32 x 32 picture is: its letters would fill the bar
+/// from edge to edge, larger than every icon beside them. A see-through edge
+/// around it brings them to 16 points, two pixels a point on a Retina screen.
+#[cfg(target_os = "macos")]
+fn menu_bar_icon(icon: &tauri::image::Image<'_>) -> tauri::image::Image<'static> {
+    let (width, height) = (icon.width() as usize, icon.height() as usize);
+    let side = (height * 22).div_ceil(16);
+    let (wide, high) = (width + (side - height), side);
+    let (left, top) = ((wide - width) / 2, (high - height) / 2);
+    let mut rgba = vec![0u8; wide * high * 4];
+    for (row, line) in icon.rgba().chunks_exact(width * 4).enumerate().take(height) {
+        let at = ((top + row) * wide + left) * 4;
+        rgba[at..at + width * 4].copy_from_slice(line);
+    }
+    tauri::image::Image::new_owned(rgba, wide as u32, high as u32)
+}
+
 fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let open = MenuItemBuilder::with_id("open", "Open ClaudeDo").build(app)?;
     let quit_item = MenuItemBuilder::with_id("quit", "Quit ClaudeDo").build(app)?;
@@ -1504,7 +1567,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     #[cfg(target_os = "macos")]
     {
         match tauri::image::Image::from_bytes(include_bytes!("../icons/32x32.png")) {
-            Ok(icon) => tray = tray.icon(icon),
+            Ok(icon) => tray = tray.icon(menu_bar_icon(&icon)),
             Err(e) => log::line(&format!("tray icon: the picture could not be read: {e}")),
         }
     }
@@ -1534,7 +1597,7 @@ fn main() {
         // the windowing library then does not ask Windows for raw keyboard and mouse input
         .device_event_filter(tauri::DeviceEventFilter::Always)
         // a second start only brings up the window of the first
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show(app)))
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| second_start(app)))
         .invoke_handler(only_main(tauri::generate_handler![
             list_chats,
             load_chat,
@@ -1674,6 +1737,13 @@ fn main() {
         .expect("claudedo could not start");
 
     app.run(|_app, event| {
+        // macOS starts no second ClaudeDo when the user opens it again (from
+        // the Finder, Spotlight or Launchpad): it tells the one that runs,
+        // and that one brings up its window
+        #[cfg(target_os = "macos")]
+        if let tauri::RunEvent::Reopen { .. } = &event {
+            show(_app);
+        }
         // a window that is put away is no reason to quit: ClaudeDo waits in the tray
         if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
             if code.is_none() {
@@ -1728,6 +1798,24 @@ mod tests {
             window.rescale(screen);
         }
         on_screen(window.inner, window.scale, screen)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_menu_bar_icon_is_drawn_at_16_of_its_22_points() {
+        let solid = vec![255u8; 32 * 32 * 4];
+        let icon = menu_bar_icon(&tauri::image::Image::new(&solid, 32, 32));
+        assert_eq!((icon.width(), icon.height()), (44, 44));
+        let alpha = |x: usize, y: usize| icon.rgba()[(y * 44 + x) * 4 + 3];
+        // the picture itself in the middle, as it was
+        assert_eq!((alpha(6, 6), alpha(37, 6), alpha(6, 37), alpha(37, 37), alpha(21, 21)), (255, 255, 255, 255, 255));
+        // and a see-through edge of 6 pixels around it
+        assert_eq!((alpha(5, 6), alpha(6, 5), alpha(38, 37), alpha(37, 38), alpha(0, 0), alpha(43, 43)), (0, 0, 0, 0, 0, 0));
+        // with the real picture as well
+        let real = tauri::image::Image::from_bytes(include_bytes!("../icons/32x32.png")).unwrap();
+        let icon = menu_bar_icon(&real);
+        assert_eq!((icon.width(), icon.height()), (44, 44));
+        assert_eq!(icon.rgba().len(), 44 * 44 * 4);
     }
 
     const SCALES: [f64; 9] = [1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5, 3.0, 3.5];

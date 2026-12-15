@@ -1,7 +1,7 @@
 // The frame around the four views: top bar, the name, the card that says
 // "working" or "stopped", the status line, and the moving field behind it all.
 
-import { h } from './dom.js';
+import { h, MAC, keysName } from './dom.js';
 import { icon } from './icons.js';
 import { call, on, preview } from './bridge.js';
 import { createField } from './field.js';
@@ -40,6 +40,8 @@ let seat = { name: 'home', chat: null };
 let cameFrom = null;
 
 if (preview) document.documentElement.classList.add('preview');
+// the page itself says "this PC": on a Mac the words of macOS
+if (MAC) document.querySelector('.locked .dock__more').textContent = 'Claude can do nothing on this Mac until you unlock.';
 
 const back = h('button.icon-btn', { type: 'button', title: 'Back to chats', 'aria-label': 'Back to chats', onclick: () => goBack() }, icon('back'));
 
@@ -145,9 +147,9 @@ function hint() {
   if (app.run.state === 'running' && app.run.acting) return 'View only while Claude works';
   if (app.run.state === 'locked') return '';
   if (preview) return 'Preview, made-up data';
-  if (app.info.hotkeyTaken) return 'Hotkey taken, open from the tray icon';
-  const talk = app.settings.mic_key && !app.info.micKeyTaken ? `, ${app.settings.mic_key} talks` : '';
-  return `${app.settings.hotkey} opens and hides${talk}`;
+  if (app.info.hotkeyTaken) return MAC ? 'Hotkey taken, open from the menu bar icon' : 'Hotkey taken, open from the tray icon';
+  const talk = app.settings.mic_key && !app.info.micKeyTaken ? `, ${keysName(app.settings.mic_key)} talks` : '';
+  return `${keysName(app.settings.hotkey)} opens and hides${talk}`;
 }
 
 /** What a running Claude is doing, in a word: it thinks until it first looks at the screen or acts. */
@@ -182,7 +184,7 @@ on((event) => {
   if (event.type === 'state') {
     // Claude's side takes a while to come up and to answer: say that nothing
     // has happened on the PC so far, or the wait looks like a hang
-    if (event.state === 'running' && app.run.state !== 'running') $('working-step').textContent = 'No steps on this PC yet';
+    if (event.state === 'running' && app.run.state !== 'running') $('working-step').textContent = MAC ? 'No steps on this Mac yet' : 'No steps on this PC yet';
     const ended = app.run.state === 'running' && event.state !== 'running';
     // the chat Claude worked in, for as long as the run that is over was going
     const ran = ended ? app.run.chatId : null;

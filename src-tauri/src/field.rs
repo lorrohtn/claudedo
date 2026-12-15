@@ -67,13 +67,26 @@ pub fn decide(rule: &Rule, sight: &Sight) -> Result<(), No> {
     if sight.program.as_deref().is_some_and(guard::is_keeper) {
         return Err(No::Keeper);
     }
-    if !rule.only_in.is_empty() && sight.program.as_deref() != Some(rule.only_in) {
+    if !rule.only_in.is_empty() && !same_program(rule.only_in, sight.program.as_deref()) {
         return Err(No::Program(sight.program.clone()));
     }
     if !rule.title_has.is_empty() && !sight.title.to_lowercase().contains(&rule.title_has.to_lowercase()) {
         return Err(No::Title);
     }
     Ok(())
+}
+
+/// Is the program in front the one a login is tied to? On macOS the program
+/// in front is the name of an application ("google chrome"), while the vault
+/// has kept the name the user wrote with ".exe" behind it ("google
+/// chrome.exe", vault.rs `clean_program`): there that name counts without it.
+fn same_program(only_in: &str, program: Option<&str>) -> bool {
+    let Some(program) = program else { return false };
+    #[cfg(not(windows))]
+    if only_in.strip_suffix(".exe") == Some(program) {
+        return true;
+    }
+    only_in == program
 }
 
 /// Where is the keyboard now: which window is in front?
@@ -115,6 +128,18 @@ mod tests {
         // a part of a file name is not the file name
         let near = Rule { only_in: "mstsc.exe", title_has: "" };
         assert_eq!(decide(&near, &sight(Some("notmstsc.exe"), "")), Err(No::Program(Some("notmstsc.exe".to_string()))));
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn on_a_mac_a_login_tied_to_an_application_is_typed_in_it() {
+        // the vault keeps "google chrome.exe" for what the user wrote as "Google Chrome"
+        let rule = Rule { only_in: "google chrome.exe", title_has: "" };
+        assert_eq!(decide(&rule, &sight(Some("google chrome"), "Sign in")), Ok(()));
+        assert_eq!(decide(&rule, &sight(Some("safari"), "Sign in")), Err(No::Program(Some("safari".to_string()))));
+        assert_eq!(decide(&rule, &sight(None, "Sign in")), Err(No::Program(None)));
+        // a part of a name is not the name
+        assert_eq!(decide(&rule, &sight(Some("chrome"), "")), Err(No::Program(Some("chrome".to_string()))));
     }
 
     #[test]

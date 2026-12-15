@@ -39,6 +39,12 @@ pub fn surface(theme: &str) -> ([u8; 3], [u8; 3]) {
     }
 }
 
+/// What an empty `voice` (the language the system is shown in) is called in the log.
+#[cfg(not(target_os = "macos"))]
+const SYSTEM_LANGUAGE: &str = "the language of Windows";
+#[cfg(target_os = "macos")]
+const SYSTEM_LANGUAGE: &str = "the language of the Mac";
+
 /// How much Claude thinks before each step, as the settings can ask for it.
 /// Nothing at all is the model's own measure, and what ClaudeDo ships with.
 const EFFORTS: [&str; 3] = ["low", "medium", "high"];
@@ -355,7 +361,7 @@ impl Settings {
     /// The language the user talks in, for the log.
     pub fn voice_in_a_word(&self) -> &str {
         match self.voice.as_str() {
-            "" => "the language of Windows",
+            "" => SYSTEM_LANGUAGE,
             "auto" => "any language",
             code => code,
         }
@@ -680,7 +686,7 @@ impl Store {
             }
             kept.autostart = Some(on);
             if let Err(e) = write_json(&path, &kept) {
-                crate::log::line(&format!("store: how start with Windows stands could not be written down: {e}"));
+                crate::log::line(&format!("store: how {} stands could not be written down: {e}", crate::AUTOSTART));
             }
         }
     }
@@ -963,7 +969,7 @@ mod tests {
     fn the_settings_in_a_line() {
         assert_eq!(
             Settings::default().in_a_line(),
-            "shortcut Home, microphone key End, model claude-opus-5-5, thinking as the model does, claude's side started ahead on, background sky, colour violet, tools powershell=false files=false system=false web=true, talking in the language of Windows, sent after talking off, waits end when the screen is ready on, own rules none"
+            format!("shortcut Home, microphone key End, model claude-opus-5-5, thinking as the model does, claude's side started ahead on, background sky, colour violet, tools powershell=false files=false system=false web=true, talking in {SYSTEM_LANGUAGE}, sent after talking off, waits end when the screen is ready on, own rules none")
         );
         assert!(Settings { voice: "nl".into(), ..Settings::default() }.in_a_line().contains("web=true, talking in nl, sent after talking off, waits end"));
         assert!(Settings { auto_send: true, ..Settings::default() }.in_a_line().contains(", sent after talking on, "));

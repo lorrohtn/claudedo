@@ -350,14 +350,31 @@ pub(crate) fn clean_program(text: &str) -> Result<String, String> {
     if name.is_empty() {
         return Ok(name);
     }
-    if !name.ends_with(".exe") {
-        name.push_str(".exe");
+    #[cfg(windows)]
+    {
+        if !name.ends_with(".exe") {
+            name.push_str(".exe");
+        }
+        let fine = name.len() > 4 && name.len() <= 64 && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b' '));
+        if fine {
+            Ok(name)
+        } else {
+            Err("Write the program as its file name, like mstsc.exe.".into())
+        }
     }
-    let fine = name.len() > 4 && name.len() <= 64 && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b' '));
-    if fine {
-        Ok(name)
-    } else {
-        Err("Write the program as its file name, like mstsc.exe.".into())
+    // macOS: the name of the application as the Mac shows it, such as
+    // Google Chrome, the way guard.rs reads the window in front
+    #[cfg(not(windows))]
+    {
+        if let Some(stem) = name.strip_suffix(".app") {
+            name = stem.trim_end().to_string();
+        }
+        let fine = !name.is_empty() && name.chars().count() <= 64 && name.chars().all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ' | '&' | '+'));
+        if fine {
+            Ok(name)
+        } else {
+            Err("Write the program as the name of its application, like Google Chrome.".into())
+        }
     }
 }
 
@@ -495,10 +512,13 @@ mod keychain {
     #![cfg_attr(test, allow(dead_code))]
 
     use std::sync::Mutex;
+    use std::time::{Duration, Instant};
 
     use chacha20poly1305::aead::{Aead, KeyInit, Payload};
     use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
-    use security_framework::passwords::{get_generic_password, set_generic_password};
+    use core_foundation::data::CFData;
+    use security_framework::item::{ItemAddOptions, ItemAddValue, ItemClass};
+    use security_framework::passwords::get_generic_password;
 
     use super::{hex, unhex, wipe_bytes, Opened, NOT_OPENED, UNREADABLE};
 
@@ -508,9 +528,17 @@ mod keychain {
     const NONCE: usize = 12;
     /// The Keychain's word for "there is no such item".
     const NOT_FOUND: i32 = -25300;
+    /// The Keychain's word for "there is one already".
+    const DUPLICATE: i32 = -25299;
+    /// How long a no of the Keychain (the user clicked Deny, the Keychain
+    /// stayed locked) stands before it is asked again: one look at the vault
+    /// opens every login, and asks once, not once for every login.
+    const ASK_AGAIN: Duration = Duration::from_secs(5);
 
     /// The key, once it was read in this process: the Keychain is asked once.
     static CACHED: Mutex<Option<[u8; LENGTH]>> = Mutex::new(None);
+    /// The last no of the Keychain, and when it came.
+    static REFUSED: Mutex<Option<(Instant, String)>> = Mutex::new(None);
 
     /// The key of the vault, from the login Keychain. Made there when there
     /// is none at all; never when the Keychain only said no, as that would
@@ -520,25 +548,60 @@ mod keychain {
         if let Some(key) = cached.as_ref() {
             return Ok(Opened(key.to_vec()));
         }
-        let found = match get_generic_password(SERVICE, ACCOUNT) {
-            Ok(found) => Opened(found),
-            Err(e) if e.code() == NOT_FOUND => {
-                let mut fresh = Opened(vec![0u8; LENGTH]);
-                super::random(&mut fresh.0)?;
-                set_generic_password(SERVICE, ACCOUNT, &fresh.0).map_err(|e| format!("The login Keychain did not keep ClaudeDo's vault key: {e}"))?;
-                // what is there now is read back, instead of believing the write
-                Opened(get_generic_password(SERVICE, ACCOUNT).map_err(|e| format!("The login Keychain did not give ClaudeDo's vault key back: {e}"))?)
-            }
-            Err(e) => return Err(format!("The login Keychain did not give ClaudeDo's vault key: {e}")),
-        };
-        if found.0.len() != LENGTH {
-            return Err("ClaudeDo's vault key in the login Keychain is not one ClaudeDo made. Nothing was sealed or opened.".into());
+        let mut refused = REFUSED.lock().unwrap_or_else(|broken| broken.into_inner());
+        if let Some((_, why)) = refused.as_ref().filter(|(when, _)| when.elapsed() < ASK_AGAIN) {
+            return Err(why.clone());
         }
+        let found = match from_keychain() {
+            Ok(found) => found,
+            Err(why) => {
+                *refused = Some((Instant::now(), why.clone()));
+                return Err(why);
+            }
+        };
+        *refused = None;
         let mut key = [0u8; LENGTH];
         key.copy_from_slice(&found.0);
         *cached = Some(key);
         wipe_bytes(&mut key);
         Ok(found)
+    }
+
+    fn from_keychain() -> Result<Opened, String> {
+        const REFUSAL: &str = "The login Keychain did not give ClaudeDo its vault key, so no login opens for now. Nothing in the vault was changed: try again, and allow ClaudeDo when macOS asks for the Keychain";
+        let found = match get_generic_password(SERVICE, ACCOUNT) {
+            Ok(found) => Opened(found),
+            Err(e) if e.code() == NOT_FOUND => {
+                let mut fresh = Opened(vec![0u8; LENGTH]);
+                super::random(&mut fresh.0)?;
+                // only added, never written over: a key that is there by now
+                // (made in the meantime) is the one that is used
+                let added = ItemAddOptions::new(ItemAddValue::Data { class: ItemClass::generic_password(), data: CFData::from_buffer(&fresh.0) })
+                    .set_service(SERVICE)
+                    .set_account_name(ACCOUNT)
+                    .add();
+                match added {
+                    Ok(()) => {}
+                    Err(e) if e.code() == DUPLICATE => {}
+                    Err(e) => return Err(format!("The login Keychain did not keep ClaudeDo's vault key ({e}). Nothing in the vault was changed.")),
+                }
+                drop(fresh);
+                // what is there now is read back, instead of believing the write
+                Opened(get_generic_password(SERVICE, ACCOUNT).map_err(|e| format!("{REFUSAL} ({e})."))?)
+            }
+            Err(e) => return Err(format!("{REFUSAL} ({e}).")),
+        };
+        if found.0.len() != LENGTH {
+            return Err("ClaudeDo's vault key in the login Keychain is not one ClaudeDo made. Nothing was sealed or opened.".into());
+        }
+        Ok(found)
+    }
+
+    /// What the Keychain said when it last did not give the key, while that
+    /// no still stands.
+    pub(super) fn refused() -> Option<String> {
+        let refused = REFUSED.lock().unwrap_or_else(|broken| broken.into_inner());
+        refused.as_ref().filter(|(when, _)| when.elapsed() < ASK_AGAIN).map(|(_, why)| why.clone())
     }
 
     fn cipher(key: &Opened) -> ChaCha20Poly1305 {
@@ -563,7 +626,8 @@ mod keychain {
         if bytes.len() < NONCE + 16 {
             return Err(NOT_OPENED.into());
         }
-        let key = master().map_err(|_| NOT_OPENED.to_string())?;
+        // a Keychain that said no is said as such: the login itself is not broken
+        let key = master()?;
         let (nonce, body) = bytes.split_at(NONCE);
         cipher(&key).decrypt(Nonce::from_slice(nonce), Payload { msg: body, aad: mark }).map(Opened).map_err(|_| NOT_OPENED.to_string())
     }
@@ -592,6 +656,18 @@ fn seal(plain: &[u8], mark: &[u8]) -> Result<String, String> {
 #[cfg(all(target_os = "macos", not(test)))]
 fn open(sealed: &str, mark: &[u8]) -> Result<Opened, String> {
     keychain::open(sealed, mark)
+}
+
+/// Why no login opens right now, when the login Keychain did not give the
+/// key: shown above the logins, so they are not taken for broken.
+#[cfg(all(target_os = "macos", not(test)))]
+fn keychain_refused() -> Option<String> {
+    keychain::refused()
+}
+
+#[cfg(not(all(target_os = "macos", not(test))))]
+fn keychain_refused() -> Option<String> {
+    None
 }
 
 /// The tests do not call Windows' data protection. They seal with paper: it
@@ -782,7 +858,12 @@ fn key_of(lock: &Lock, password: &str) -> Result<Option<Opened>, String> {
         return Err(NOT_OURS.into());
     }
     let key = derive(password, &salt, lock.rounds)?;
-    let right = open(&lock.check, &mark2(Some(&key)).0).is_ok_and(|opened| opened.0 == CHECK);
+    let right = match open(&lock.check, &mark2(Some(&key)).0) {
+        Ok(opened) => opened.0 == CHECK,
+        Err(why) if why == NOT_OPENED || why == UNREADABLE => false,
+        // the Keychain said no (macOS): that says nothing about the password
+        Err(why) => return Err(why),
+    };
     Ok(right.then_some(key))
 }
 
@@ -1441,7 +1522,7 @@ impl Vault {
             has_password: kept.lock.is_some(),
             open: !matches!(door, Door::Shut),
             logins: kept.logins.iter().map(|login| shown(login, &door, &used)).collect(),
-            problem: lost.then(|| "The vault file no longer has the vault password you unlocked it with: it was changed outside ClaudeDo.".to_string()),
+            problem: lost.then(|| "The vault file no longer has the vault password you unlocked it with: it was changed outside ClaudeDo.".to_string()).or_else(keychain_refused),
             one_password: if whole { kept.onepassword.as_ref().map(|tied| tie_head(tied, &door)) } else { None },
         }
     }
@@ -1711,7 +1792,7 @@ impl Vault {
             .iter()
             .find(|login| same_name(&login.name, &wanted))
             .ok_or_else(|| "There is no login with that name in the vault. list_logins gives the names; only the user can add one.".to_string())?;
-        unseal(login, &door).map_err(|_| NOT_FOR_CLAUDE.to_string())
+        unseal(login, &door).map_err(|why| if why == CHANGED || why == NOT_OPENED || why == UNREADABLE { NOT_FOR_CLAUDE.to_string() } else { why })
     }
 
     fn note_use(&self, id: &str, program: Option<&str>) {
@@ -1829,6 +1910,10 @@ pub(crate) fn type_out(login: &Typable, password: bool, enter: bool, hands: &key
 
 #[cfg(test)]
 mod tests {
+    /// how a program a login is tied to is kept: a file name on Windows,
+    /// the name of the application on a Mac
+    const MSTSC: &str = if cfg!(windows) { "mstsc.exe" } else { "mstsc" };
+
     use super::*;
 
     #[test]
@@ -1855,7 +1940,10 @@ mod tests {
     fn a_program_is_a_file_name() {
         assert_eq!(clean_program(""), Ok(String::new()));
         assert_eq!(clean_program("  MSTSC.exe "), Ok("mstsc.exe".to_string()));
+        #[cfg(windows)]
         assert_eq!(clean_program("putty"), Ok("putty.exe".to_string()));
+        #[cfg(not(windows))]
+        assert_eq!(clean_program("Google Chrome.app"), Ok("google chrome".to_string()));
         assert!(clean_program("C:\\Windows\\mstsc.exe").is_err());
         assert!(clean_program("..\\x.exe").is_err());
         assert!(clean_program(&format!("{}.exe", "a".repeat(64))).is_err());
@@ -1990,7 +2078,7 @@ mod tests {
         let names: Vec<&str> = state.logins.iter().map(|login| login.name.as_str()).collect();
         assert_eq!(names, ["lab servers", "vortex"]);
         let far = &state.logins[1];
-        assert_eq!((far.only_in.as_str(), far.title_has.as_str(), far.enter, far.broken), ("mstsc.exe", "Vortex", false, false));
+        assert_eq!((far.only_in.as_str(), far.title_has.as_str(), far.enter, far.broken), (MSTSC, "Vortex", false, false));
         assert!(state.logins[0].enter);
         // neither a user name nor a password stands in the file
         let text = file(&dir);
@@ -2023,7 +2111,7 @@ mod tests {
         // where it may be typed
         vault.update(&id, &Change { only_in: "chrome", title_has: "vcenter", enter: false, secret: None }).unwrap();
         let record = vault.fetch("lab servers").unwrap();
-        assert_eq!((record.only_in(), record.title_has(), record.enter()), ("chrome.exe", "vcenter", false));
+        assert_eq!((record.only_in(), record.title_has(), record.enter()), (if cfg!(windows) { "chrome.exe" } else { "chrome" }, "vcenter", false));
         assert_eq!((record.user(), record.secret()), ("ops@lab", "p@ss w0rd!é€"));
         drop(record);
         // a new password, the user name stays
@@ -2062,7 +2150,7 @@ mod tests {
         let state = vault.state();
         assert!(state.has_password && !state.open);
         assert_eq!(state.logins.len(), 2);
-        assert_eq!((state.logins[1].only_in.as_str(), state.logins[1].title_has.as_str()), ("mstsc.exe", "Vortex"));
+        assert_eq!((state.logins[1].only_in.as_str(), state.logins[1].title_has.as_str()), (MSTSC, "Vortex"));
         assert_eq!(vault.fetch("vortex").err().unwrap(), LOCKED_FOR_CLAUDE);
         assert_eq!(vault.told(), Err(LOCKED_FOR_CLAUDE.to_string()));
         assert_eq!(vault.add(&NewLogin { name: "third", ..LAB }), Err(LOCKED.to_string()));
@@ -2109,7 +2197,7 @@ mod tests {
         write(&edited);
         let state = vault.state();
         assert!(state.logins[0].enter && state.logins[0].only_in.is_empty());
-        assert_eq!(state.logins[1].only_in, "mstsc.exe");
+        assert_eq!(state.logins[1].only_in, MSTSC);
         let record = vault.fetch("lab servers").unwrap();
         assert!(record.enter() && record.only_in().is_empty());
         drop(record);
@@ -2188,7 +2276,7 @@ mod tests {
         vault.update(&id, &Change { only_in: "", title_has: "", enter: false, secret: None }).unwrap();
         vault.update(&id, &Change { only_in: "putty", title_has: "", enter: true, secret: None }).unwrap();
         let record = vault.fetch("anywhere").unwrap();
-        assert!(record.only_in() == "putty.exe" && record.enter() && record.secret() == "typed anywhere");
+        assert!(record.only_in() == if cfg!(windows) { "putty.exe" } else { "putty" } && record.enter() && record.secret() == "typed anywhere");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -2241,7 +2329,7 @@ mod tests {
         vault.add(&LAB).unwrap();
         vault.add(&FAR).unwrap();
         let told = vault.told().unwrap();
-        assert_eq!(told, "Logins in the vault: \"lab servers\", \"vortex\" (only in mstsc.exe, only in a window with \"Vortex\" in its title).");
+        assert_eq!(told, format!("Logins in the vault: \"lab servers\", \"vortex\" (only in {MSTSC}, only in a window with \"Vortex\" in its title)."));
         for secret in ["ops@lab", "p@ss", "adm-jan", "S3cret"] {
             assert!(!told.contains(secret));
         }

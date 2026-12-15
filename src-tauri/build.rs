@@ -202,6 +202,15 @@ fn mac_helper() {
     let source = Path::new("../engine/mac-helper.swift");
     println!("cargo:rerun-if-changed=../engine/mac-helper.swift");
     let target = Path::new("../engine/bin/mac-helper");
+    // Built only when it is missing or older than its source: the Tauri build
+    // script watches the whole engine folder (a resource), so a helper written
+    // on every run would have every next build run this script again.
+    let modified = |path: &Path| fs::metadata(path).and_then(|meta| meta.modified()).ok();
+    if let (Some(built), Some(written)) = (modified(target), modified(source)) {
+        if built >= written {
+            return;
+        }
+    }
     let _ = fs::create_dir_all("../engine/bin");
     let status = std::process::Command::new("swiftc")
         // the oldest macOS ClaudeDo runs on (tauri.macos.conf.json)

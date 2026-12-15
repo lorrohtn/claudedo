@@ -222,11 +222,19 @@ fn build(app: &AppHandle, label: &str, screen: &Monitor) -> tauri::Result<Webvie
     // the colour of ClaudeDo's window (since 0.4.11): one of a few names, only ever small letters
     let theme = app.state::<Shared>().settings.lock().map(|settings| settings.theme.clone()).unwrap_or_default();
     let theme = if crate::store::THEMES.contains(&theme.as_str()) { theme } else { String::new() };
+    // On macOS the window covers the menu bar as well, and on a MacBook with
+    // a notch the camera sits in the middle of it, where the note hangs: the
+    // page is told how far down its screen the menu bar reaches, in its own
+    // pixels, so the note can hang below it.
+    #[cfg(target_os = "macos")]
+    let below = format!(" top: {},", (screen.work_area().position.y - at.y).max(0));
+    #[cfg(not(target_os = "macos"))]
+    let below = "";
     let win = WebviewWindowBuilder::new(app, label, WebviewUrl::App("veil.html".into()))
         .title("ClaudeDo")
         // where this screen begins on the desktop, so the page can turn a
         // place on the desktop into a place on itself, and the colour to draw in
-        .initialization_script(format!("window.__veil = {{ x: {}, y: {}, theme: '{theme}' }};", at.x, at.y))
+        .initialization_script(format!("window.__veil = {{ x: {}, y: {},{below} theme: '{theme}' }};", at.x, at.y))
         .on_page_load(|window, payload| {
             if matches!(payload.event(), PageLoadEvent::Finished) {
                 let label = window.label().to_string();

@@ -174,8 +174,17 @@ func findApp(_ name: String) -> NSRunningApplication? {
         ?? running.first { ($0.localizedName ?? "").lowercased().contains(wanted) }
 }
 
+/// 1Password is the user's own (policy.rs): it is not brought to the front
+/// by a name that only resembles it, such as "password" or its bundle id.
+func isOnePassword(_ app: NSRunningApplication) -> Bool {
+    let name = (app.localizedName ?? "").lowercased().replacingOccurrences(of: " ", with: "")
+    let bundle = (app.bundleIdentifier ?? "").lowercased()
+    return name.contains("1password") || bundle.contains("1password") || bundle.contains("onepassword") || bundle.hasPrefix("com.agilebits.")
+}
+
 func activate(_ name: String) -> Bool {
     guard let app = findApp(name) else { return false }
+    if isOnePassword(app) { fail("1Password is the user's own: ClaudeDo does not let you bring it to the front.") }
     if app.isHidden { app.unhide() }
     return app.activate(options: [.activateAllWindows])
 }
@@ -215,10 +224,14 @@ let readable: Set<String> = ["AXStaticText", "AXHeading", "AXImage", "AXValueInd
 
 var found: [[String: Any]] = []
 var visited = 0
+/// A program that is busy answers each question only after the timeout (six
+/// seconds by default): the walk stops in time with what it has, well within
+/// the twenty seconds mac-mcp.mjs waits for this program.
+let walkEnds = Date().addingTimeInterval(8)
 
 func walk(_ element: AXUIElement, depth: Int, clip: CGRect, withText: Bool) {
     visited += 1
-    if visited > 4000 || found.count > 600 || depth > 40 { return }
+    if visited > 4000 || found.count > 600 || depth > 40 || Date() > walkEnds { return }
     let role = text(element, kAXRoleAttribute)
     let rect = frame(element)
     if let rect = rect, rect.width > 1, rect.height > 1, rect.intersects(clip) {
@@ -233,10 +246,14 @@ func walk(_ element: AXUIElement, depth: Int, clip: CGRect, withText: Bool) {
             let enabled = (attr(element, kAXEnabledAttribute) as? Bool) ?? true
             let focused = (attr(element, kAXFocusedAttribute) as? Bool) ?? false
             if isInteractive || !name.isEmpty {
+                // the middle of the part that is in the window: a long list or
+                // text area reaches far past it, and its own middle can lie
+                // outside the window, on whatever is there
+                let seen = rect.intersection(clip)
                 found.append([
                     "role": role, "name": String(name.prefix(120)),
                     "value": String(value.prefix(120)),
-                    "x": rect.midX, "y": rect.midY, "width": rect.width, "height": rect.height,
+                    "x": seen.midX, "y": seen.midY, "width": rect.width, "height": rect.height,
                     "enabled": enabled, "focused": focused, "interactive": isInteractive,
                 ])
             }
@@ -251,6 +268,8 @@ func tree(withText: Bool) -> [String: Any] {
         fail("ClaudeDo may not read windows yet: allow it in System Settings > Privacy & Security > Accessibility")
     }
     guard let app = frontApp() else { fail("no program is in front") }
+    // one second at most for each question, for every program (the system-wide element sets it for all)
+    AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 1.0)
     let element = AXUIElementCreateApplication(app.processIdentifier)
     var clip = CGRect(x: -100000, y: -100000, width: 200000, height: 200000)
     var title = ""
@@ -284,6 +303,8 @@ func resize(_ name: String?, x: Double?, y: Double?, w: Double?, h: Double?) {
     guard AXIsProcessTrusted() else {
         fail("ClaudeDo may not move windows yet: allow it in System Settings > Privacy & Security > Accessibility")
     }
+    // a program that was named and is not running is not swapped for the one in front
+    if let name = name, findApp(name) == nil { fail("no running program is called \(name)") }
     let app = name.flatMap { findApp($0) } ?? frontApp()
     guard let app = app else { fail("that program is not running") }
     let element = AXUIElementCreateApplication(app.processIdentifier)

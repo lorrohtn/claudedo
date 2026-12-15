@@ -7,12 +7,14 @@
 //
 // Since 0.4.6 the page also connects the user's 1Password account (onepass.js).
 
-import { h, clock, dayName } from '../dom.js';
+import { h, clock, dayName, MAC } from '../dom.js';
 import { icon } from '../icons.js';
 import { askTwice } from '../confirm.js';
 import { onePasswordGroup } from './onepass.js';
 
-const ABOUT_NO_PASSWORD = 'Without a vault password a login is sealed under your Windows account alone: a program that runs under that account can ask Windows to open it. '
+const ABOUT_NO_PASSWORD = (MAC
+  ? 'Without a vault password a login is sealed with a key in your login Keychain alone: a program that runs under your Mac account and gets that key from the Keychain can open it. '
+  : 'Without a vault password a login is sealed under your Windows account alone: a program that runs under that account can ask Windows to open it. ')
   + 'With one, no login opens until you have typed the vault password here, once each time ClaudeDo starts.';
 const ABOUT_FORGETTING = 'ClaudeDo keeps the vault password nowhere. If you forget it, the logins stay closed for good: you empty the vault and add them again. '
   + 'A few words in a row make a good one.';
@@ -22,7 +24,9 @@ const ABOUT_NAMES = 'Claude only ever gets the names. When it asks, ClaudeDo typ
   + 'Neither goes to Claude, into a chat or back onto this page.';
 const ABOUT_WHERE = 'ClaudeDo types a login wherever Claude put the keyboard. Name a program, or words from a window title, to keep a login to that one.';
 const ABOUT_EMPTYING = 'Deletes every login, the vault password and the link with 1Password. This is the way out when the vault password is lost. Nothing in the vault can be got back. 1Password itself is not touched.';
-const BROKEN = 'This login does not open. It was sealed under another Windows account, another PC or another vault password, or it was changed outside ClaudeDo. '
+const BROKEN = (MAC
+  ? 'This login does not open. It was sealed under another Mac user account, on another Mac or under another vault password, ClaudeDo\'s key in the login Keychain is gone, or it was changed outside ClaudeDo. '
+  : 'This login does not open. It was sealed under another Windows account, another PC or another vault password, or it was changed outside ClaudeDo. ')
   + 'Delete it and add it again.';
 const NOT_THE_SAME = 'The two are not the same. Type the new vault password twice.';
 

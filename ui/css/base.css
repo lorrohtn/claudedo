@@ -62,6 +62,7 @@
   color: var(--text);
   font: 400 13px / 20px var(--font-ui);
   font-synthesis: none;
+  -webkit-user-select: none;
   user-select: none;
 }
 
