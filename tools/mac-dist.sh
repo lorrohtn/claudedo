@@ -67,7 +67,7 @@ fi
 
 say "building in a temporary copy"
 work="$(mktemp -d "${TMPDIR:-/tmp}/claudedo-build.XXXXXX")"
-trap 'rm -rf "$work"' EXIT
+trap 'for disk in $(held 2>/dev/null); do hdiutil detach "$disk" -force >/dev/null 2>&1; done; rm -rf "$work"' EXIT
 # (anchored with /: a folder named release deeper down, in node_modules, stays;
 # the helper is built again by build.rs in the copy)
 rsync -a --exclude .git --exclude /src-tauri/target --exclude /release --exclude /engine/bin/mac-helper "$root/" "$work/claudedo/"
@@ -77,7 +77,17 @@ sep=$'\x1f'
 # the oldest macOS ClaudeDo runs on, for the C++ of the recogniser as well
 export MACOSX_DEPLOYMENT_TARGET=13.5
 export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$HOME/.cargo=cargo${sep}--remap-path-prefix=$HOME/.rustup=rustup${sep}--remap-path-prefix=$work/claudedo=claudedo"
-(cd "$work/claudedo/src-tauri" && cargo tauri build --bundles app,dmg)
+tauri() { (cd "$work/claudedo/src-tauri" && cargo tauri "$@"); }
+# the disks of the build that hdiutil still has attached
+held() { hdiutil info | awk -v w="$work" '/image-path/ {p=$0} /^\/dev\/disk[0-9]+\t/ && index(p, w) {print $1; p=""}'; }
+if ! tauri build --bundles app,dmg; then
+  # hdiutil sometimes cannot let go of the disk the DMG is made on ("Resource
+  # busy", Spotlight looks at it): let it go, and make only the DMG again
+  say "the DMG once more"
+  for disk in $(held); do hdiutil detach "$disk" -force || true; done
+  sleep 3
+  tauri bundle --bundles dmg
+fi
 
 version="$(node -p "require('$root/src-tauri/tauri.conf.json').version")"
 mkdir -p release
