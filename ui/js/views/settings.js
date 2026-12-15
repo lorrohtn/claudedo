@@ -36,13 +36,17 @@ const ABOUT_WEB = 'Search the web: Claude looks things up by itself, as it does 
   + `The search runs at Anthropic, so what Claude searches for goes there. Nothing on this ${MAC ? 'Mac' : 'PC'} is touched by it.`;
 
 const MODIFIERS = ['Control', 'Alt', 'Shift', 'Meta'];
+// Keys that are pressed on the way to a combination, or by mistake, and are no
+// part of one: the recorder goes on listening past them (fn and the globe key
+// on a Mac, Caps Lock everywhere).
+const PASSING = ['CapsLock', 'Fn', 'FnLock', 'Hyper', 'Super', 'Symbol', 'SymbolLock', 'NumLock', 'ScrollLock', 'AltGraph', 'OS', 'Unidentified', 'Dead', 'Process'];
 const NAMED = {
   Delete: 'Delete', Insert: 'Insert', Home: 'Home', End: 'End', PageUp: 'PageUp', PageDown: 'PageDown',
   Space: 'Space', Backspace: 'Backspace', ArrowUp: 'Up', ArrowDown: 'Down', ArrowLeft: 'Left', ArrowRight: 'Right',
 };
 // The keys that can be the hotkey with nothing held. The program has the same list.
 const ALONE = ['Home', 'End', 'Insert', 'PageUp', 'PageDown'];
-const NOT_A_HOTKEY = MAC ? 'Use Cmd, Ctrl, Option or Shift together with a key. On their own only Home, End, Insert, Page Up and Page Down can be the hotkey.' : 'Use Ctrl, Alt or Win together with a key. On their own only Home, End, Insert, Page Up and Page Down can be the hotkey.';
+const NOT_A_HOTKEY = MAC ? 'Hold Cmd, Ctrl or Option (Shift may be held too) and press a letter, a digit, an F-key, Space or an arrow. On their own only Home (fn+←), End (fn+→), Page Up and Page Down can be the hotkey.' : 'Use Ctrl, Alt or Win together with a key. On their own only Home, End, Insert, Page Up and Page Down can be the hotkey.';
 
 const TEST = 'Test the Esc key';
 const ABOUT_TEST = MAC ? 'Some windows may keep the keyboard to themselves. '
@@ -95,6 +99,9 @@ const tidy = (rules) => String(rules ?? '').replace(/\r\n?/g, '\n').trim();
 /** The keys of a keydown as "Ctrl+Alt+K" or "Home". '' while only modifiers are down, null when it cannot be a hotkey. */
 function combo(event) {
   if (MODIFIERS.includes(event.key)) return '';
+  // a key with no place of its own on the keyboard (fn, the globe key), or
+  // one that is no key of a combination: wait for the next
+  if (PASSING.includes(event.key) && !NAMED[event.code] && !/^(Key|Digit|F\d)/.test(event.code)) return '';
   const code = event.code;
   let key = NAMED[code];
   if (!key && /^Key[A-Z]$/.test(code)) key = code.slice(3);
@@ -106,6 +113,14 @@ function combo(event) {
   // Nothing held: only a few keys may be taken from every program like that.
   // Shift alone is not enough for any key.
   return !mods.length && ALONE.includes(key) ? key : null;
+}
+
+/** What a keydown was, said the way this keyboard names it: "Shift+K", "Cmd+/". */
+function heard(event) {
+  const mods = [event.ctrlKey && 'Ctrl', event.altKey && 'Alt', event.shiftKey && 'Shift', event.metaKey && 'Win'].filter(Boolean).map(keyName);
+  const code = event.code || '';
+  const key = NAMED[code] || code.replace(/^(Key|Digit)/, '') || event.key || '?';
+  return [...mods, key].join('+');
 }
 
 /** Is this hotkey one key with nothing held? Then no other program gets that key while ClaudeDo runs. */
@@ -452,6 +467,7 @@ export function settingsView(ctx) {
       note.classList.toggle('hint--bad', isTaken);
       note.textContent = listening
         ? (canBeNone ? 'Esc keeps the old keys. Backspace: no key.' : 'Esc keeps the old keys.')
+          + (MAC ? ' Cmd with Q, W, H, M, C, V, X, A or Z is macOS\'s own and never reaches ClaudeDo.' : '')
         : isTaken ? 'Another program has these keys. Pick other keys.'
           : about(now);
     };
@@ -477,9 +493,15 @@ export function settingsView(ctx) {
       }
       const keys = combo(event);
       if (keys === '') return;
+      // keys that cannot be the hotkey: say what was heard, and go on
+      // listening, so the next try needs no click
+      if (keys === null) {
+        problem.textContent = `${heard(event)} cannot be the hotkey. ${NOT_A_HOTKEY}`;
+        return;
+      }
+      problem.textContent = '';
       end();
-      if (keys === null) problem.textContent = NOT_A_HOTKEY;
-      else if (keys !== settings[field]) save({ [field]: keys });
+      if (keys !== settings[field]) save({ [field]: keys });
     });
 
     show();
