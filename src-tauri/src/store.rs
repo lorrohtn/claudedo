@@ -23,6 +23,13 @@ const PINS: &str = "pins.json";
 const AS_FOUND: &str = "settings-as-found.json";
 const UNREAD: &str = "The settings file could not be read when ClaudeDo started, so ClaudeDo leaves it as it is. Quit ClaudeDo from its tray icon and start it again.";
 const BACKGROUNDS: [&str; 7] = ["sky", "aurora", "tide", "haze", "silk", "marble", "ember"];
+/// The typefaces of the window: OpenDyslexic for what Claude says (as ClaudeDo
+/// always had it), Inter throughout, or the system's own.
+const FONTS: [&str; 3] = ["dyslexic", "inter", "system"];
+
+fn first_font() -> String {
+    FONTS[0].into()
+}
 /// The colours the window can wear (since 0.4.11), as ui/js/themes.js has them.
 pub const THEMES: [&str; 6] = ["violet", "blue", "aqua", "green", "gold", "rose"];
 
@@ -225,6 +232,9 @@ pub struct Settings {
     /// The colour of the whole window, its title, its background and the
     /// line around the screen while Claude works (since 0.4.11).
     pub theme: String,
+    /// The typeface of the window, one of `FONTS` (since 0.4.11 for macOS).
+    #[serde(default = "first_font")]
+    pub font: String,
     pub tools: Tools,
     /// End a wait as soon as the screen has changed and stands still again.
     /// For that ClaudeDo itself looks at the screen while a wait is on
@@ -261,6 +271,7 @@ impl Default for Settings {
             ahead: true,
             background: "sky".into(),
             theme: "violet".into(),
+            font: first_font(),
             tools: Tools::default(),
             watch: true,
             rules: String::new(),
@@ -324,6 +335,7 @@ impl Settings {
         take(map, "ahead", &mut read.ahead, &mut lost);
         take(map, "background", &mut read.background, &mut lost);
         take(map, "theme", &mut read.theme, &mut lost);
+        take(map, "font", &mut read.font, &mut lost);
         // switches that cannot be read are off, every one of them: that is
         // the careful side
         take(map, "tools", &mut read.tools, &mut lost);
@@ -437,6 +449,10 @@ impl Settings {
         if !THEMES.contains(&self.theme.as_str()) {
             self.theme = fresh.theme;
             reset.push("theme");
+        }
+        if !FONTS.contains(&self.font.as_str()) {
+            self.font = fresh.font;
+            reset.push("font");
         }
         let model_ok = !self.model.is_empty()
             && self.model.len() <= 64
@@ -933,6 +949,7 @@ mod tests {
             ahead: false,
             background: "tide".into(),
             theme: "gold".into(),
+            font: "system".into(),
             tools: Tools { powershell: true, files: false, system: true, web: false },
             watch: false,
             rules: "Answer in Dutch.\nNever close a window I did not ask you to close.".into(),
@@ -957,6 +974,13 @@ mod tests {
         let (read, lost) = Settings::read(&odd).unwrap();
         assert_eq!(lost, vec!["background", "effort"]);
         assert_eq!(read, Settings { background: "sky".into(), effort: String::new(), ..saved.clone() });
+        // a typeface ClaudeDo does not know: OpenDyslexic, as before there was a choice
+        let odd = text.replace(r#""font": "system""#, r#""font": "comic""#);
+        let (read, lost) = Settings::read(&odd).unwrap();
+        assert_eq!((read.font.as_str(), lost), ("dyslexic", vec!["font"]));
+        // settings written before there was a choice keep the typeface they had
+        let older = text.replace(r#""font": "system","#, "");
+        assert_eq!(Settings::read(&older).unwrap().0.font, "dyslexic");
 
         // a shortcut Windows cannot be asked for is none: Home, and it is named
         let odd = text.replace("Ctrl+Alt+K", "Shift+K");

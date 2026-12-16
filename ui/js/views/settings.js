@@ -88,6 +88,8 @@ const ABOUT_TALKING = 'The microphone button next to Send, or the microphone key
   + 'What you say appears in grey while you talk, and turns white when you are done. '
   + `ClaudeDo does that on this ${MAC ? 'Mac' : 'PC'}: the microphone is open only while you record, and the sound is never saved or sent. `
   + 'Pick the language you talk in. Auto tells it by ear, which takes a little longer.';
+const ABOUT_FONT = 'OpenDyslexic, the typeface the Claude app calls "Dyslexic friendly", is for what Claude says, and the rest of the window is in Inter. Inter and '
+  + (MAC ? 'San Francisco, the Mac\'s own,' : 'Segoe UI, the one of Windows,') + ' are for the whole window.';
 const ABOUT_COLOUR = 'The window, the title, the background and the line around the screen while Claude works all take this colour, in ten tones of it.';
 const ABOUT_AUTO_SEND = 'On: when you end talking with the microphone button, the microphone key or Enter, '
   + 'the message is sent to Claude as soon as your words stand in the box, and Claude starts on it. '
@@ -138,7 +140,7 @@ export function settingsView(ctx) {
   const problem = h('p.banner.banner--bad', { role: 'alert' });
   // Each group keeps its own node, so reading one again never wipes what is
   // being typed in another.
-  const groups = Object.fromEntries(['claude', 'logins', 'stop', 'may', 'rules', 'talking', 'hotkey', 'startup', 'waiting', 'colour', 'background', 'about']
+  const groups = Object.fromEntries(['claude', 'logins', 'stop', 'may', 'rules', 'talking', 'hotkey', 'startup', 'waiting', 'colour', 'background', 'font', 'about']
     .map((name) => [name, h('section.group')]));
   el.append(lock, problem, ...Object.values(groups));
 
@@ -437,6 +439,7 @@ export function settingsView(ctx) {
       problem.textContent = String(err);
       ctx.field.setScene(settings.background);
       ctx.dress(settings.theme);
+      ctx.typeface(settings.font);
     }
     paintRest();
     // one of the saved settings has its switch under Start-up
@@ -619,6 +622,12 @@ export function settingsView(ctx) {
         ctx.field.setScene(background);
         save({ background });
       }));
+    fill(groups.font, 'Font',
+      choice('Font', [['dyslexic', 'OpenDyslexic'], ['inter', 'Inter'], ['system', MAC ? 'San Francisco' : 'Segoe UI']], settings.font || 'dyslexic', (font) => {
+        ctx.typeface(font);
+        save({ font });
+      }),
+      h('p.hint', null, ABOUT_FONT));
     fill(groups.about, 'About',
       h('p', null, `ClaudeDo ${ctx.info.version}`),
       h('p.hint.path', null, `Chats, settings, the vault and the log (claudedo.log) are kept in ${ctx.info.dataDir}`),

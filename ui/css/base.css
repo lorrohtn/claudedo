@@ -42,10 +42,19 @@
      It comes with the program, so it is always there; a character it does
      not have is taken from the typeface of the window. */
   --font-read: "OpenDyslexic", "Inter", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
-  --font-mono: "Cascadia Mono", "Cascadia Code", Consolas, monospace;
+  /* Cascadia and Consolas come with Windows; a Mac has SF Mono (ui-monospace) and Menlo */
+  --font-mono: "Cascadia Mono", "Cascadia Code", Consolas, ui-monospace, "SF Mono", Menlo, monospace;
 
   --gap: 16px;
   --ease: 0.12s;
+}
+
+/* The typeface the user picked in the settings (the root's data-font):
+   OpenDyslexic for what Claude says is the one above. */
+:root[data-font="inter"] { --font-read: var(--font-ui); }
+:root[data-font="system"] {
+  --font-ui: -apple-system, BlinkMacSystemFont, system-ui, "Segoe UI Variable Text", "Segoe UI", sans-serif;
+  --font-read: var(--font-ui);
 }
 
 @media (prefers-reduced-motion: reduce) {

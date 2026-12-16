@@ -207,6 +207,7 @@ export function createPreview() {
     ahead: true,
     background: 'sky',
     theme: new URLSearchParams(window.location.search).get('theme') || 'violet',
+    font: 'dyslexic',
     tools: { powershell: false, files: false, system: false, web: true },
     watch: true,
     rules: '',
@@ -598,6 +599,7 @@ export function createPreview() {
         background: next.background,
         // one of the six the program knows, or violet
         theme: ['violet', 'blue', 'aqua', 'green', 'gold', 'rose'].includes(next.theme) ? next.theme : 'violet',
+        font: ['dyslexic', 'inter', 'system'].includes(next.font) ? next.font : 'dyslexic',
         tools: { ...settings.tools, ...next.tools },
         watch: next.watch !== false,
         // as the program keeps them: line ends of one kind, nothing around the text, 4000 characters at most

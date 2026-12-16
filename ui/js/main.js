@@ -24,6 +24,11 @@ function dress(name) {
   wear(name);
   field.setTheme(name);
 }
+
+/** The typeface the user picked: "dyslexic" (what Claude says in OpenDyslexic), "inter" or "system". */
+function typeface(font) {
+  document.documentElement.dataset.font = font || 'dyslexic';
+}
 // `acting`: Claude has looked at the screen or done something on the PC in
 // this run. Until then the window stays up and Claude only thinks and answers.
 // `vault`: whether the vault has a password and is open, and the logins by
@@ -73,6 +78,7 @@ const ctx = {
   applyPins(pins) { app.pins = pins; },
   open,
   dress,
+  typeface,
   setTitle,
   setActions,
   readVault,
@@ -88,6 +94,7 @@ const ctx = {
     app.settings = settings;
     field.setScene(settings.background);
     dress(settings.theme);
+    typeface(settings.font);
     paintStatus();
   },
 };
@@ -248,6 +255,7 @@ try {
   [app.settings, app.info, app.run, app.vault, app.pins] = await Promise.all([call('get_settings'), call('app_info'), call('get_state'), call('vault_state').catch(() => null), call('list_pins').catch(() => [])]);
   field.setScene(app.settings.background);
   dress(app.settings.theme);
+  typeface(app.settings.font);
   paintStatus();
   open('home');
 } catch (err) {
