@@ -165,6 +165,27 @@
 
 .empty { padding: 10px; color: var(--dim); }
 
+/* ---------- pinned tasks: above the chats on the first screen ---------- */
+
+.pins { padding-bottom: 6px; }
+.pins__head { display: flex; align-items: baseline; justify-content: space-between; padding-right: 10px; }
+.pins__add { color: var(--accent-hi); font-size: 12px; line-height: 16px; transition: color var(--ease); }
+.pins__add:hover { color: var(--text); }
+.pins__none { padding: 2px 10px 8px; color: var(--dim); font-size: 12px; line-height: 17px; }
+.pins__miss { margin: -2px 12px 8px; color: var(--stop); font-size: 12px; line-height: 17px; }
+.pins__miss[hidden] { display: none; }
+.pinrow { display: flex; align-items: center; gap: 2px; }
+.pinrow__run { flex: 1; min-width: 0; }
+.pinrow__run:disabled { opacity: 0.55; pointer-events: none; }
+.pinrow__icon { display: inline-flex; flex: none; color: var(--accent-hi); }
+.pinrow__edit { opacity: 0; transition: opacity var(--ease); }
+.pinrow:hover .pinrow__edit, .pinrow__edit:focus-visible { opacity: 1; }
+.pinform { display: grid; gap: 10px; padding: 8px 10px 14px; }
+.pinform .banner { margin-bottom: 0; }
+.pinform__word { color: var(--dim); font-size: 12px; line-height: 16px; }
+.pinform .actions { margin-top: 2px; }
+.pinform [hidden] { display: none; }
+
 /* ---------- chat ---------- */
 
 .chat { display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) auto; height: 100%; }

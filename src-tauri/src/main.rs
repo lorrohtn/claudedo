@@ -363,6 +363,27 @@ fn delete_chat(app: AppHandle, shared: State<'_, Shared>, id: String) -> Result<
     Ok(())
 }
 
+// ---------------------------------------------------------------- pinned tasks
+
+#[tauri::command(async)]
+fn list_pins(shared: State<'_, Shared>) -> Vec<store::Pin> {
+    shared.store.pins()
+}
+
+#[tauri::command(async)]
+fn save_pin(app: AppHandle, shared: State<'_, Shared>, id: Option<String>, name: String, text: String) -> Result<Vec<store::Pin>, String> {
+    let pins = shared.store.save_pin(id.as_deref(), &name, &text)?;
+    emit(&app, json!({ "type": "pins" }));
+    Ok(pins)
+}
+
+#[tauri::command(async)]
+fn delete_pin(app: AppHandle, shared: State<'_, Shared>, id: String) -> Result<Vec<store::Pin>, String> {
+    let pins = shared.store.delete_pin(&id)?;
+    emit(&app, json!({ "type": "pins" }));
+    Ok(pins)
+}
+
 // ---------------------------------------------------------------- settings
 
 #[tauri::command]
@@ -1639,6 +1660,9 @@ fn main() {
             voice_stop,
             voice_cancel,
             delete_chat,
+            list_pins,
+            save_pin,
+            delete_pin,
             get_settings,
             save_settings,
             get_autostart,

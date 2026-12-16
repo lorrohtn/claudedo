@@ -19,6 +19,7 @@ const STUCK: &str = "ClaudeDo's own files are in use. Try again.";
 /// The settings file, and the copy that is kept of it when ClaudeDo could not
 /// read all of it: the file as it was found, before anything is written.
 const SETTINGS: &str = "settings.json";
+const PINS: &str = "pins.json";
 const AS_FOUND: &str = "settings-as-found.json";
 const UNREAD: &str = "The settings file could not be read when ClaudeDo started, so ClaudeDo leaves it as it is. Quit ClaudeDo from its tray icon and start it again.";
 const BACKGROUNDS: [&str; 7] = ["sky", "aurora", "tide", "haze", "silk", "marble", "ember"];
@@ -124,6 +125,38 @@ pub struct ChatHead {
     pub title: String,
     pub created_at: u64,
     pub updated_at: u64,
+}
+
+/// A task the user does often, pinned: started again with one click on the
+/// first screen, or by its word ("/self-assessment") in the card. Its text is
+/// sent as the user's own message, as if typed.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Pin {
+    pub id: String,
+    pub name: String,
+    pub text: String,
+    pub created_at: u64,
+}
+
+/// The longest name of a pinned task, in characters.
+pub const MOST_PIN_NAME: usize = 40;
+/// The longest text of a pinned task, in characters.
+pub const MOST_PIN_TEXT: usize = 20_000;
+
+/// The word a pinned task is started by: its name in small letters, with a
+/// dash for every run of spaces and other marks. "Self assessments" is
+/// "self-assessments".
+pub fn pin_word(name: &str) -> String {
+    let mut word = String::new();
+    for c in name.trim().chars().flat_map(char::to_lowercase) {
+        if c.is_alphanumeric() {
+            word.push(c);
+        } else if !word.is_empty() && !word.ends_with('-') {
+            word.push('-');
+        }
+    }
+    word.trim_end_matches('-').to_string()
 }
 
 /// What Claude may do on top of seeing the screen and using the mouse, the
@@ -584,6 +617,65 @@ impl Store {
     pub fn delete(&self, id: &str) -> Result<(), String> {
         let _one = self.writing.lock().map_err(|_| STUCK.to_string())?;
         fs::remove_file(self.chat_file(id)?).map_err(|e| format!("The chat could not be deleted: {e}"))
+    }
+
+    /// The pinned tasks, in the order they were pinned.
+    pub fn pins(&self) -> Vec<Pin> {
+        read_json(&self.dir.join(PINS)).unwrap_or_default()
+    }
+
+    /// Pin a task, or change one (`id`). Gives back every pinned task.
+    pub fn save_pin(&self, id: Option<&str>, name: &str, text: &str) -> Result<Vec<Pin>, String> {
+        let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+        let text = text.trim();
+        if name.is_empty() || pin_word(&name).is_empty() {
+            return Err("Give the task a name, with at least one letter or digit.".into());
+        }
+        if name.chars().count() > MOST_PIN_NAME {
+            return Err(format!("Keep the name to {MOST_PIN_NAME} characters."));
+        }
+        if text.is_empty() {
+            return Err("Write what Claude should do.".into());
+        }
+        if text.chars().count() > MOST_PIN_TEXT {
+            return Err(format!("Keep the task to {MOST_PIN_TEXT} characters."));
+        }
+        let _one = self.writing.lock().map_err(|_| STUCK.to_string())?;
+        let mut pins = self.pins();
+        let word = pin_word(&name);
+        if pins.iter().any(|pin| Some(pin.id.as_str()) != id && pin_word(&pin.name) == word) {
+            return Err(format!("There already is a task called /{word}. Pick another name."));
+        }
+        match id {
+            Some(id) => {
+                let pin = pins.iter_mut().find(|pin| pin.id == id).ok_or("That task is no longer pinned.")?;
+                pin.name = name;
+                pin.text = text.to_string();
+            }
+            None => {
+                let now = now_ms();
+                let mut stamp = now;
+                while pins.iter().any(|pin| pin.id == stamp.to_string()) {
+                    stamp += 1;
+                }
+                pins.push(Pin { id: stamp.to_string(), name, text: text.to_string(), created_at: now });
+            }
+        }
+        write_json(&self.dir.join(PINS), &pins)?;
+        Ok(pins)
+    }
+
+    /// Take a task off the pinned ones. Gives back the ones that are left.
+    pub fn delete_pin(&self, id: &str) -> Result<Vec<Pin>, String> {
+        let _one = self.writing.lock().map_err(|_| STUCK.to_string())?;
+        let mut pins = self.pins();
+        let before = pins.len();
+        pins.retain(|pin| pin.id != id);
+        if pins.len() == before {
+            return Err("That task is no longer pinned.".into());
+        }
+        write_json(&self.dir.join(PINS), &pins)?;
+        Ok(pins)
     }
 
     /// The settings as they were saved, read at the start. What the user
@@ -1125,6 +1217,38 @@ mod tests {
         assert!(store.locked());
         store.delete(&chat.id).unwrap();
         assert!(store.list().is_empty());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_pinned_task_has_a_word_of_its_own() {
+        assert_eq!(pin_word("  Self assessments "), "self-assessments");
+        assert_eq!(pin_word("TOPdesk: tickets!"), "topdesk-tickets");
+        assert_eq!(pin_word("Zelfbeoordeling ééN"), "zelfbeoordeling-één");
+        assert_eq!(pin_word("!!"), "");
+    }
+
+    #[test]
+    fn tasks_are_pinned_changed_and_taken_off() {
+        let dir = std::env::temp_dir().join(format!("claudedo-pins-test-{}", now_ms()));
+        let store = Store::open(dir.clone());
+        assert!(store.pins().is_empty());
+        let pins = store.save_pin(None, "Self  assessments", "  Open the dashboards  ").unwrap();
+        assert_eq!((pins.len(), pins[0].name.as_str(), pins[0].text.as_str()), (1, "Self assessments", "Open the dashboards"));
+        // one word, one task
+        assert!(store.save_pin(None, "self-assessments", "x").is_err());
+        assert!(store.save_pin(None, "", "x").is_err());
+        assert!(store.save_pin(None, "Tickets", "   ").is_err());
+        assert!(store.save_pin(None, &"a".repeat(MOST_PIN_NAME + 1), "x").is_err());
+        let id = pins[0].id.clone();
+        let pins = store.save_pin(Some(&id), "Self assessments", "Open the dashboards and log in").unwrap();
+        assert_eq!(pins[0].text, "Open the dashboards and log in");
+        let pins = store.save_pin(None, "Tickets", "Pick up the tickets").unwrap();
+        assert_eq!(pins.len(), 2);
+        assert_eq!(Store::open(dir.clone()).pins(), pins);
+        let pins = store.delete_pin(&id).unwrap();
+        assert_eq!(pins.iter().map(|pin| pin.name.as_str()).collect::<Vec<_>>(), ["Tickets"]);
+        assert!(store.delete_pin(&id).is_err());
         let _ = fs::remove_dir_all(dir);
     }
 }

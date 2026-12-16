@@ -1,15 +1,55 @@
 import { h, clock, dayName } from '../dom.js';
 import { icon } from '../icons.js';
 import { composer } from '../composer.js';
+import { expand, pinForm, pinList } from '../pins.js';
 
 /** The first screen: what ClaudeDo is for, the card a new chat starts in, and every chat there has been. */
-export function homeView(ctx) {
+export function homeView(ctx, params = {}) {
   let chats = [];
-  const list = h('div.chats');
+  // The list scrolls as one: the pinned tasks (or their form) on top, the
+  // chats under them. Each part is filled apart, so a form being typed in is
+  // never taken out of the page and put back, which would lose the cursor.
+  const top = h('div');
+  const days = h('div');
+  const list = h('div.chats', null, top, days);
+  // said under the card when a /word names no pinned task
+  const miss = h('p.pins__miss', { role: 'alert', hidden: true });
   const box = composer(ctx, {
     placeholder: 'What should Claude do on this computer?',
-    send: (text) => ctx.open('chat', { first: text }),
+    send(text) {
+      const asked = expand(text, ctx.pins);
+      if (asked.missing) {
+        miss.textContent = `There is no pinned task called /${asked.missing}.`;
+        miss.hidden = false;
+        box.set(text);
+        return;
+      }
+      miss.hidden = true;
+      ctx.open('chat', { first: asked.text ?? text });
+    },
   });
+
+  // The pinned tasks stand above the chats. Their form takes their place
+  // while a task is pinned or changed.
+  let form = null;
+  const pins = pinList(ctx, {
+    start: (pin) => {
+      if (ctx.run.state === 'idle') ctx.open('chat', { first: pin.text });
+    },
+    edit: (pin) => openForm(pin),
+    add: () => openForm({ name: '', text: '' }),
+  });
+  function openForm(pin) {
+    form = pinForm(ctx, pin, (saved) => {
+      if (saved) ctx.applyPins(saved);
+      form = null;
+      paint();
+      box.focus();
+    });
+    paint();
+    list.scrollTop = 0;
+    form.focus();
+  }
   // Only there while a part Claude needs is missing on this computer.
   const notice = h('button.notice', { type: 'button', hidden: true, onclick: () => ctx.open('settings') },
     h('span.notice__text'),
@@ -37,7 +77,7 @@ export function homeView(ctx) {
 
   const el = h('section.home', null,
     h('p.lede', null, 'Hand Claude the keys to this computer. Esc takes them back.'),
-    h('div', null, notice, vaultNotice, startNotice, box.el),
+    h('div', null, notice, vaultNotice, startNotice, box.el, miss),
     list);
 
   function paintVault() {
@@ -61,7 +101,10 @@ export function homeView(ctx) {
           live ? (ctx.run.acting ? 'Working' : 'Thinking') : clock(chat.updatedAt))));
     }
     if (!rows.length) rows.push(h('p.empty', null, 'No chats yet. Every chat you start is kept here.'));
-    list.replaceChildren(...rows);
+    pins.paint(ctx.pins, ctx.run.state !== 'idle');
+    const above = form ? form.el : pins.el;
+    if (top.firstChild !== above) top.replaceChildren(above);
+    days.replaceChildren(...rows);
   }
 
   async function read() {
@@ -69,7 +112,7 @@ export function homeView(ctx) {
       chats = await ctx.call('list_chats');
       paint();
     } catch (err) {
-      list.replaceChildren(h('p.empty', null, `The chats could not be read: ${err}`));
+      days.replaceChildren(h('p.empty', null, `The chats could not be read: ${err}`));
     }
   }
 
@@ -88,11 +131,13 @@ export function homeView(ctx) {
   read();
   check();
   paintVault();
+  // came here from "Pin this task" in a chat
+  if (params.pin) openForm(params.pin);
 
   return {
     el,
     actions: [h('button.icon-btn', { type: 'button', title: 'Settings', 'aria-label': 'Settings', onclick: () => ctx.open('settings') }, icon('settings'))],
-    shown: () => box.focus(),
+    shown: () => (form ? form.focus() : box.focus()),
     mic: () => box.mic(),
     onEvent(event) {
       if (event.type === 'state') {
@@ -100,6 +145,8 @@ export function homeView(ctx) {
         if (event.state === 'idle') box.focus();
       } else if (event.type === 'chats') {
         read();
+      } else if (event.type === 'pins') {
+        paint();
       } else if (event.type === 'engine') {
         check();
       } else if (event.type === 'vault') {

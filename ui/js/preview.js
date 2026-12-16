@@ -197,6 +197,8 @@ const later = (value, ms) => new Promise((resolve) => { setTimeout(() => resolve
 
 export function createPreview() {
   const chats = seed(Date.now());
+  // one pinned task, as a user would have it
+  const pins = [{ id: '1', name: 'Self assessments', text: 'Open the Claude app, open the chat "Self assessments" and follow what it says: open the dashboards from CtrlTab, log in, and take a screenshot of each.', createdAt: Date.now() }];
   const settings = {
     hotkey: 'Home',
     mic_key: 'End',
@@ -447,6 +449,29 @@ export function createPreview() {
   });
 
   const commands = {
+    list_pins: () => pins.map((pin) => ({ ...pin })),
+
+    save_pin({ id, name, text }) {
+      const tidy = String(name ?? '').split(/\s+/).filter(Boolean).join(' ');
+      const word = tidy.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '-').replace(/^-+|-+$/g, '');
+      if (!word) throw new Error('Give the task a name, with at least one letter or digit.');
+      if (!String(text ?? '').trim()) throw new Error('Write what Claude should do.');
+      const same = (one) => one.name.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '-').replace(/^-+|-+$/g, '') === word;
+      if (pins.some((one) => one.id !== id && same(one))) throw new Error(`There already is a task called /${word}. Pick another name.`);
+      if (id) Object.assign(pins.find((one) => one.id === id) ?? {}, { name: tidy, text: text.trim() });
+      else pins.push({ id: String(Date.now()), name: tidy, text: text.trim(), createdAt: Date.now() });
+      emit({ type: 'pins' });
+      return pins.map((pin) => ({ ...pin }));
+    },
+
+    delete_pin({ id }) {
+      const at = pins.findIndex((one) => one.id === id);
+      if (at < 0) throw new Error('That task is no longer pinned.');
+      pins.splice(at, 1);
+      emit({ type: 'pins' });
+      return pins.map((pin) => ({ ...pin }));
+    },
+
     list_chats: () => chats
       .map(({ id, title, createdAt, updatedAt }) => ({ id, title, createdAt, updatedAt }))
       .sort((a, b) => b.updatedAt - a.updatedAt),

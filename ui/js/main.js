@@ -29,7 +29,7 @@ function dress(name) {
 // `vault`: whether the vault has a password and is open, and the logins by
 // their names. Never a user name or a password: the program does not hand
 // those to this page.
-const app = { run: { state: 'idle', step: 0, chatId: null, acting: false }, settings: null, info: null, vault: null };
+const app = { run: { state: 'idle', step: 0, chatId: null, acting: false }, settings: null, info: null, vault: null, pins: [] };
 let current = null;
 let flashing = 0;
 // Where the window is: the view, and for a chat which one. A new chat has its
@@ -67,6 +67,10 @@ const ctx = {
   get settings() { return app.settings; },
   get info() { return app.info; },
   get vault() { return app.vault; },
+  /** The pinned tasks, as the program said last. */
+  get pins() { return app.pins; },
+  /** The program has the pinned tasks as they are now. */
+  applyPins(pins) { app.pins = pins; },
   open,
   dress,
   setTitle,
@@ -200,6 +204,13 @@ on((event) => {
     if (ran && !(seat.name === 'chat' && seat.chat === ran)) open('chat', { id: ran });
   } else if (event.type === 'item' && event.item.kind === 'step' && event.chatId === app.run.chatId) {
     $('working-step').textContent = `Step ${event.item.n}: ${event.item.tool}`;
+  } else if (event.type === 'pins') {
+    // a task was pinned, changed or unpinned: read them before the view hears of it
+    call('list_pins').then((pins) => {
+      app.pins = pins;
+      current?.onEvent?.(event);
+    }).catch(() => {});
+    return;
   } else if (event.type === 'shown') {
     field.setAwake(true);
     readVault();
@@ -234,7 +245,7 @@ if (!preview) {
 
 try {
   // the window opens without the vault when the vault cannot be read: its own screen says what is wrong
-  [app.settings, app.info, app.run, app.vault] = await Promise.all([call('get_settings'), call('app_info'), call('get_state'), call('vault_state').catch(() => null)]);
+  [app.settings, app.info, app.run, app.vault, app.pins] = await Promise.all([call('get_settings'), call('app_info'), call('get_state'), call('vault_state').catch(() => null), call('list_pins').catch(() => [])]);
   field.setScene(app.settings.background);
   dress(app.settings.theme);
   paintStatus();

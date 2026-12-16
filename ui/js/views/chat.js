@@ -3,6 +3,7 @@ import { icon } from '../icons.js';
 import { composer } from '../composer.js';
 import { deleteButton } from '../confirm.js';
 import { markdown } from '../markdown.js';
+import { expand } from '../pins.js';
 
 const NEAR = 48;        // this close to the end of the chat counts as at the end
 const BY_HAND = 1200;   // a scroll this soon after the reader's wheel, key or pointer is the reader's own
@@ -16,6 +17,8 @@ export function chatView(ctx, { id = null, title = '', first = '' } = {}) {
   let steps = null;         // the run of steps the next step joins
   const rows = new Map();   // every step on screen, by its place in the chat
   const early = [];         // reports that arrived before they could be placed
+  const asked = [];         // what the user wrote in this chat, for pinning it as a task
+  let named = title;        // what the chat is called, the name a pinned task gets at first
 
   // The lines stand in `flow`, and `log` is the window they scroll in: how
   // tall the chat is and how much room it has are measured apart.
@@ -142,6 +145,7 @@ export function chatView(ctx, { id = null, title = '', first = '' } = {}) {
       if (item.kind === 'note') {
         flow.append(h('p.note', null, item.text));
       } else if (item.kind === 'user') {
+        asked.push(item.text);
         // your words in a bubble on the right, exactly as you typed them
         flow.append(h('div.msg.msg--user', { title: clock(item.at) }, item.text));
       } else {
@@ -165,6 +169,7 @@ export function chatView(ctx, { id = null, title = '', first = '' } = {}) {
     try {
       const chat = await ctx.call('load_chat', { id: chatId });
       ctx.setTitle(chat.title);
+      named = chat.title;
       for (const item of chat.items) add(item, false);
       // a chat opens at its newest line
       follow = true;
@@ -176,8 +181,15 @@ export function chatView(ctx, { id = null, title = '', first = '' } = {}) {
     for (const event of early.splice(0)) place(event);
   }
 
-  async function send(text) {
+  async function send(typed) {
     if (sending || !ready || ctx.run.state !== 'idle') return;
+    // "/name": the pinned task of that name
+    const wanted = expand(typed, ctx.pins);
+    if (wanted.missing) {
+      say(`There is no pinned task called /${wanted.missing}.`);
+      return;
+    }
+    const text = wanted.text ?? typed;
     sending = true;
     // who sends a message reads on from there: their words, and what Claude does with them
     follow = true;
@@ -187,6 +199,7 @@ export function chatView(ctx, { id = null, title = '', first = '' } = {}) {
       if (chatId === null) {
         chatId = sent.chatId;
         ctx.setTitle(sent.title);
+        named = sent.title;
         ctx.setActions(actions());
       }
     } catch (err) {
@@ -200,7 +213,14 @@ export function chatView(ctx, { id = null, title = '', first = '' } = {}) {
 
   function actions() {
     if (chatId === null) return [];
-    return [deleteButton({
+    const pin = h('button.icon-btn', {
+      type: 'button',
+      title: 'Pin this task',
+      'aria-label': 'Pin this task',
+      // what the user asked in this chat becomes the task, to read over and change before it is pinned
+      onclick: () => ctx.open('home', { pin: { name: String(named || '').length <= 40 ? named || '' : '', text: asked.join('\n\n') } }),
+    }, icon('pin'));
+    return [pin, deleteButton({
       title: 'Delete this chat',
       question: 'Delete for good?',
       async run() {
