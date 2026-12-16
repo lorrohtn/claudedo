@@ -1,6 +1,7 @@
 import { h, clock, dayName } from '../dom.js';
 import { icon } from '../icons.js';
 import { composer } from '../composer.js';
+import { deleteButton } from '../confirm.js';
 import { expand, pinForm, pinList } from '../pins.js';
 
 /** The first screen: what ClaudeDo is for, the card a new chat starts in, and every chat there has been. */
@@ -95,10 +96,29 @@ export function homeView(ctx, params = {}) {
         rows.push(h('h2.day', null, name));
       }
       const live = ctx.run.state === 'running' && ctx.run.chatId === chat.id;
-      rows.push(h('button.chatrow', { type: 'button', onclick: () => ctx.open('chat', { id: chat.id, title: chat.title }) },
-        h('span.chatrow__title', null, chat.title),
-        h(live ? 'span.chatrow__time.chatrow__time--live' : 'span.chatrow__time', null,
-          live ? (ctx.run.acting ? 'Working' : 'Thinking') : clock(chat.updatedAt))));
+      // a bin beside every chat: the first click asks, a second one deletes it.
+      // Not beside the chat Claude works in.
+      const bin = deleteButton({
+        title: `Delete ${chat.title}`,
+        question: 'Delete?',
+        disabled: live,
+        async run() {
+          try {
+            await ctx.call('delete_chat', { id: chat.id });
+            miss.hidden = true;
+          } catch (err) {
+            miss.textContent = `Not deleted: ${err}`;
+            miss.hidden = false;
+          }
+        },
+      });
+      bin.classList.add('chatline__bin');
+      rows.push(h('div.chatline', null,
+        h('button.chatrow', { type: 'button', onclick: () => ctx.open('chat', { id: chat.id, title: chat.title }) },
+          h('span.chatrow__title', null, chat.title),
+          h(live ? 'span.chatrow__time.chatrow__time--live' : 'span.chatrow__time', null,
+            live ? (ctx.run.acting ? 'Working' : 'Thinking') : clock(chat.updatedAt))),
+        bin));
     }
     if (!rows.length) rows.push(h('p.empty', null, 'No chats yet. Every chat you start is kept here.'));
     pins.paint(ctx.pins, ctx.run.state !== 'idle');

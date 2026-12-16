@@ -162,6 +162,12 @@
 .chatrow__time--live { color: var(--accent-hi); }
 .chatrow:hover, .chatrow:focus-visible { background: var(--panel); color: var(--text); }
 .chatrow:focus-visible { outline-offset: -2px; }
+/* a chat in the list, and the bin beside it: seen while the pointer is on the line */
+.chatline { display: flex; align-items: center; gap: 2px; }
+.chatline > .chatrow { flex: 1; min-width: 0; }
+.chatline__bin { opacity: 0; transition: opacity var(--ease); }
+.chatline:hover .chatline__bin, .chatline__bin:focus-visible, .chatline__bin.icon-btn--armed { opacity: 1; }
+.chatline__bin:disabled { visibility: hidden; }
 
 .empty { padding: 10px; color: var(--dim); }
 
