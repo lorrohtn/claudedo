@@ -6,18 +6,18 @@
 //
 //   node tools/make-title.mjs <out.svg> [theme]
 //
-// The theme is one of the names in themes.js; violet when left out.
+// The theme is one of the names in themes.js or a colour as #rrggbb; violet when left out.
 
 import { writeFileSync } from 'node:fs';
 import { TEXT, INK, INKS, COVER } from '../ui/js/wordmark-art.js';
-import { THEMES, FIRST } from '../ui/js/themes.js';
+import { NAMED, FIRST, hexOf, theme } from '../ui/js/themes.js';
 
 const [, , out, name = FIRST] = process.argv;
-if (!out || !THEMES[name]) {
-  console.error(`usage: node tools/make-title.mjs <out.svg> [${Object.keys(THEMES).join('|')}]`);
+if (!out || (hexOf(name) !== name && !Object.hasOwn(NAMED, name))) {
+  console.error(`usage: node tools/make-title.mjs <out.svg> [${Object.keys(NAMED).join('|')}|#rrggbb]`);
   process.exit(2);
 }
-const look = THEMES[name];
+const look = theme(name);
 const tones = look.tones;
 
 // The inks of the title as in app.css (.mark): each lit at the top and in
