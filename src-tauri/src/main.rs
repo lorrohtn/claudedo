@@ -459,10 +459,10 @@ fn save_settings(app: AppHandle, shared: State<'_, Shared>, settings: Settings) 
     if next.voice != current.voice {
         log::line(&format!("settings: talking is now in {}", next.voice_in_a_word()));
     }
-    if next.theme != current.theme {
-        log::line(&format!("settings: the colour is now {}", next.theme));
+    if next.theme != current.theme || next.light != current.light {
+        log::line(&format!("settings: the colour is now {} at lightness {}", next.theme, next.light));
         if let Some(win) = app.get_webview_window("main") {
-            paint_edge(&win, &next.theme);
+            paint_edge(&win, &next.theme, next.light);
         }
     }
     if next.auto_send != current.auto_send {
@@ -1035,11 +1035,11 @@ fn settle_bounds(app: &AppHandle, bounds: Bounds, scale: f64) {
     });
 }
 
-/// Dress what Windows itself draws of the window in the colours of a theme:
+/// Dress what Windows itself draws of the window in the colour that was picked:
 /// the thin edge around it, in the colour of the lines inside, and what is
 /// behind the page.
-fn paint_edge(win: &WebviewWindow, theme: &str) {
-    let (ink, edge) = store::surface(theme);
+fn paint_edge(win: &WebviewWindow, theme: &str, light: u8) {
+    let (ink, edge) = store::surface(theme, light);
     let _ = win.set_background_color(Some(Color(ink[0], ink[1], ink[2], 255)));
     // on macOS the edge of the window is the system's own
     #[cfg(not(windows))]
@@ -1057,8 +1057,8 @@ fn paint_edge(win: &WebviewWindow, theme: &str) {
 
 /// Make the window. It is made hidden; `show` brings it up.
 fn build_window(app: &AppHandle, bounds: Option<Bounds>) -> tauri::Result<WebviewWindow> {
-    let theme = app.state::<Shared>().settings.lock().map(|settings| settings.theme.clone()).unwrap_or_default();
-    let (ink, _) = store::surface(&theme);
+    let (theme, light) = app.state::<Shared>().settings.lock().map(|settings| (settings.theme.clone(), settings.light)).unwrap_or_default();
+    let (ink, _) = store::surface(&theme, light);
     let win = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
         .title("ClaudeDo")
         .decorations(false)
@@ -1084,7 +1084,7 @@ fn build_window(app: &AppHandle, bounds: Option<Bounds>) -> tauri::Result<Webvie
             let _ = DwmSetWindowAttribute(h, DWMWA_WINDOW_CORNER_PREFERENCE, &round as *const _ as *const c_void, 4);
         }
     }
-    paint_edge(&win, &theme);
+    paint_edge(&win, &theme, light);
     if let Some(bounds) = bounds {
         if let Some(scale) = restore_bounds(&win, bounds) {
             settle_bounds(app, bounds, scale);

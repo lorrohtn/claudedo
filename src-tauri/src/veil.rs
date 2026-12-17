@@ -219,9 +219,9 @@ fn later(app: &AppHandle, work: impl FnOnce(&AppHandle) + Send + 'static) {
 /// screen once its page is there.
 fn build(app: &AppHandle, label: &str, screen: &Monitor) -> tauri::Result<WebviewWindow> {
     let (at, size) = (*screen.position(), *screen.size());
-    // the colour of ClaudeDo's window (since 0.4.11): one of a few names, only ever small letters
+    // the colour of ClaudeDo's window (since 0.4.11): #rrggbb or one of a few names, and never anything else
     let theme = app.state::<Shared>().settings.lock().map(|settings| settings.theme.clone()).unwrap_or_default();
-    let theme = if crate::store::THEMES.contains(&theme.as_str()) { theme } else { String::new() };
+    let theme = if crate::store::is_colour(&theme) { theme } else { String::new() };
     // On macOS the window covers the menu bar as well, and on a MacBook with
     // a notch the camera sits in the middle of it, where the note hangs: the
     // page is told how far down its screen the menu bar reaches, in its own

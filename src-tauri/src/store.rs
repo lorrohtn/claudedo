@@ -22,7 +22,8 @@ const SETTINGS: &str = "settings.json";
 const PINS: &str = "pins.json";
 const AS_FOUND: &str = "settings-as-found.json";
 const UNREAD: &str = "The settings file could not be read when ClaudeDo started, so ClaudeDo leaves it as it is. Quit ClaudeDo from its tray icon and start it again.";
-const BACKGROUNDS: [&str; 7] = ["sky", "aurora", "tide", "haze", "silk", "marble", "ember"];
+/// What can move behind the window; "clear" is nothing at all.
+const BACKGROUNDS: [&str; 8] = ["clear", "sky", "aurora", "tide", "haze", "silk", "marble", "ember"];
 /// The typefaces of the window: OpenDyslexic for what Claude says (as ClaudeDo
 /// always had it), Inter throughout, or the system's own.
 const FONTS: [&str; 3] = ["dyslexic", "inter", "system"];
@@ -30,20 +31,86 @@ const FONTS: [&str; 3] = ["dyslexic", "inter", "system"];
 fn first_font() -> String {
     FONTS[0].into()
 }
-/// The colours the window can wear (since 0.4.11), as ui/js/themes.js has them.
-pub const THEMES: [&str; 6] = ["violet", "blue", "aqua", "green", "gold", "rose"];
+/// The colours with a name the window could wear before there was a colour
+/// wheel, with the colour each of them is (NAMED in ui/js/themes.js).
+/// Settings that still hold a name keep it.
+const NAMED: [(&str, &str); 6] =
+    [("violet", "#9146ff"), ("blue", "#217bf4"), ("aqua", "#05b9cf"), ("green", "#06c281"), ("gold", "#efad32"), ("rose", "#e8519f")];
+/// How light the window can be: from 0, dark, to this.
+const LIGHTEST: u8 = 100;
 
-/// What Windows itself paints of a theme: the window behind the page (ink)
+/// Is this a colour as the settings keep it: # and six small hex digits, or
+/// one of the old names? Nothing else may go into a page (veil.rs).
+pub fn is_colour(theme: &str) -> bool {
+    NAMED.iter().any(|(name, _)| *name == theme)
+        || theme.strip_prefix('#').is_some_and(|hex| hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+}
+
+/// Red, green and blue of a colour the settings can hold; anything else is violet.
+fn bytes_of(theme: &str) -> [u8; 3] {
+    let hex = NAMED.iter().find(|(name, _)| *name == theme).map_or(theme, |(_, hex)| *hex);
+    let hex = if is_colour(hex) { hex } else { NAMED[0].1 };
+    [1, 3, 5].map(|at| u8::from_str_radix(&hex[at..at + 2], 16).unwrap_or(0))
+}
+
+/// Red, green and blue as light, from an OKLCH colour. Outside 0 to 1: no screen can show it.
+fn light_of(l: f64, c: f64, h: f64) -> [f64; 3] {
+    let (a, b) = (c * h.cos(), c * h.sin());
+    let x = (l + 0.3963377774 * a + 0.2158037573 * b).powi(3);
+    let y = (l - 0.1055613458 * a - 0.0638541728 * b).powi(3);
+    let z = (l - 0.0894841775 * a - 1.291485548 * b).powi(3);
+    [
+        4.0767416621 * x - 3.3077115913 * y + 0.2309699292 * z,
+        -1.2684380046 * x + 2.6097574011 * y - 0.3413193965 * z,
+        -0.0041960863 * x - 0.7034186147 * y + 1.707614701 * z,
+    ]
+}
+
+/// An OKLCH colour as a screen shows it, made paler where it has to be.
+fn painted(l: f64, c: f64, h: f64) -> [u8; 3] {
+    let fits = |c: f64| light_of(l, c, h).iter().all(|v| (-0.0001..=1.0001).contains(v));
+    let mut chroma = c;
+    if !fits(c) {
+        let (mut low, mut high) = (0.0, c);
+        for _ in 0..20 {
+            let mid = (low + high) / 2.0;
+            if fits(mid) {
+                low = mid;
+            } else {
+                high = mid;
+            }
+        }
+        chroma = low;
+    }
+    light_of(l, chroma, h).map(|v| {
+        let v = v.max(0.0);
+        let shown = if v <= 0.0031308 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 };
+        (shown.clamp(0.0, 1.0) * 255.0).round() as u8
+    })
+}
+
+/// What Windows itself paints of the window: what is behind the page (ink)
 /// and the thin edge it draws around the window (line), as red, green, blue.
-/// The same colours as ink and line in ui/js/themes.js; an unknown name is violet.
-pub fn surface(theme: &str) -> ([u8; 3], [u8; 3]) {
-    match theme {
-        "blue" => ([0x06, 0x0b, 0x15], [0x11, 0x29, 0x4d]),
-        "aqua" => ([0x02, 0x0e, 0x10], [0x01, 0x30, 0x37]),
-        "green" => ([0x04, 0x0e, 0x08], [0x04, 0x33, 0x1f]),
-        "gold" => ([0x10, 0x0a, 0x04], [0x39, 0x26, 0x02]),
-        "rose" => ([0x12, 0x07, 0x0c], [0x41, 0x1b, 0x2d]),
-        _ => ([0x0c, 0x09, 0x14], [0x2d, 0x21, 0x49]),
+/// Worked out as ui/js/themes.js does it for the page (`work`), from the
+/// picked colour and how light the window is: change both together.
+pub fn surface(theme: &str, light: u8) -> ([u8; 3], [u8; 3]) {
+    let [r, g, b] = bytes_of(theme).map(|v| {
+        let v = f64::from(v) / 255.0;
+        if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    });
+    let l = (0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b).cbrt();
+    let m = (0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b).cbrt();
+    let s = (0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b).cbrt();
+    let a = 1.9779984951 * l - 2.428592205 * m + 0.4505937099 * s;
+    let z = 0.0259040371 * l + 0.7827717662 * m - 0.808675766 * s;
+    let (tint, hue) = ((a.hypot(z) / 0.2).min(1.0), z.atan2(a));
+    let light = f64::from(light.min(LIGHTEST));
+    if light > 50.0 {
+        let floor = 0.86 + 0.125 * ((light - 50.0) / 50.0);
+        (painted(floor, 0.008 * tint, hue), painted(floor - 0.12, 0.03 * tint, hue))
+    } else {
+        let floor = 0.15 + 0.17 * (light / 50.0);
+        (painted(floor, 0.02 * tint, hue), painted(floor + 0.125, 0.065 * tint, hue))
     }
 }
 
@@ -230,8 +297,11 @@ pub struct Settings {
     pub ahead: bool,
     pub background: String,
     /// The colour of the whole window, its title, its background and the
-    /// line around the screen while Claude works (since 0.4.11).
+    /// line around the screen while Claude works: #rrggbb from the colour
+    /// wheel, or one of the six names there were before it (0.4.11).
     pub theme: String,
+    /// How light the window is: 0 is dark, as it always was, 100 is light.
+    pub light: u8,
     /// The typeface of the window, one of `FONTS` (since 0.4.11 for macOS).
     #[serde(default = "first_font")]
     pub font: String,
@@ -271,6 +341,7 @@ impl Default for Settings {
             ahead: true,
             background: "sky".into(),
             theme: "violet".into(),
+            light: 0,
             font: first_font(),
             tools: Tools::default(),
             watch: true,
@@ -335,6 +406,7 @@ impl Settings {
         take(map, "ahead", &mut read.ahead, &mut lost);
         take(map, "background", &mut read.background, &mut lost);
         take(map, "theme", &mut read.theme, &mut lost);
+        take(map, "light", &mut read.light, &mut lost);
         take(map, "font", &mut read.font, &mut lost);
         // switches that cannot be read are off, every one of them: that is
         // the careful side
@@ -385,13 +457,14 @@ impl Settings {
     pub fn in_a_line(&self) -> String {
         let thinking = if self.effort.is_empty() { "as the model does" } else { self.effort.as_str() };
         format!(
-            "shortcut {}, microphone key {}, model {}, thinking {thinking}, claude's side started ahead {}, background {}, colour {}, tools powershell={} files={} system={} web={}, talking in {}, sent after talking {}, waits end when the screen is ready {}, own rules {}",
+            "shortcut {}, microphone key {}, model {}, thinking {thinking}, claude's side started ahead {}, background {}, colour {} at lightness {}, tools powershell={} files={} system={} web={}, talking in {}, sent after talking {}, waits end when the screen is ready {}, own rules {}",
             self.hotkey,
             if self.mic_key.is_empty() { "none" } else { self.mic_key.as_str() },
             self.model,
             if self.ahead { "on" } else { "off" },
             self.background,
             self.theme,
+            self.light,
             self.tools.powershell,
             self.tools.files,
             self.tools.system,
@@ -446,9 +519,13 @@ impl Settings {
             self.background = fresh.background;
             reset.push("background");
         }
-        if !THEMES.contains(&self.theme.as_str()) {
+        if !is_colour(&self.theme) {
             self.theme = fresh.theme;
             reset.push("theme");
+        }
+        if self.light > LIGHTEST {
+            self.light = fresh.light;
+            reset.push("light");
         }
         if !FONTS.contains(&self.font.as_str()) {
             self.font = fresh.font;
@@ -835,35 +912,50 @@ mod tests {
     }
 
     #[test]
-    fn the_window_wears_one_of_six_colours_violet_first() {
-        // settings an older ClaudeDo wrote say nothing about it: violet, as before
+    fn the_window_wears_any_colour_violet_first() {
+        // settings an older ClaudeDo wrote say nothing about it: violet and dark, as before
         let (old, lost) = Settings::read(r#"{ "hotkey": "Home", "revision": 1 }"#).unwrap();
-        assert_eq!((old.theme.as_str(), lost), ("violet", vec![]));
-        for name in THEMES {
-            assert_eq!(Settings { theme: name.into(), ..Settings::default() }.cleaned().theme, name);
+        assert_eq!((old.theme.as_str(), old.light, lost), ("violet", 0, vec![]));
+        // a colour of the wheel, and every name there was before it, stays as it is
+        for colour in NAMED.iter().map(|(name, _)| *name).chain(["#2fa8ff", "#000000", "#ffffff"]) {
+            assert_eq!(Settings { theme: colour.into(), ..Settings::default() }.cleaned().theme, colour);
         }
-        // anything else is violet again, and said to be
+        // anything else is violet again, and said to be: it goes into a page
         let (odd, lost) = Settings::read(r#"{ "theme": "red</style>", "revision": 1 }"#).unwrap();
         assert_eq!((odd.theme.as_str(), lost), ("violet", vec!["theme"]));
-        assert_eq!(Settings { theme: "Gold".into(), ..Settings::default() }.cleaned().theme, "violet");
-        // what goes into a page as a name is only ever small letters
-        assert!(THEMES.iter().all(|name| name.bytes().all(|b| b.is_ascii_lowercase())));
+        for odd in ["Gold", "#2FA8FF", "#2fa8f", "#2fa8ff0", "2fa8ff", "#2fa8f'", "#é1234", "#", ""] {
+            assert_eq!(Settings { theme: odd.into(), ..Settings::default() }.cleaned().theme, "violet", "{odd}");
+        }
+    }
+
+    #[test]
+    fn the_window_is_dark_or_light_or_in_between() {
+        for light in [0, 50, 51, 100] {
+            assert_eq!(Settings { light, ..Settings::default() }.cleaned().light, light);
+        }
+        for odd in ["101", "300", "-1", "2.5", "\"light\""] {
+            let (read, lost) = Settings::read(&format!(r#"{{ "light": {odd}, "theme": "gold", "revision": 1 }}"#)).unwrap();
+            assert_eq!((read.light, read.theme.as_str(), lost), (0, "gold", vec!["light"]), "{odd}");
+        }
     }
 
     #[test]
     fn windows_paints_the_same_colours_as_the_page() {
-        // every theme of the page, with the ink and the line Windows is given for it
-        let page = include_str!("../../ui/js/themes.js");
-        let hex = |[r, g, b]: [u8; 3]| format!("#{r:02x}{g:02x}{b:02x}");
-        for name in THEMES {
-            let at = page.find(&format!("  {name}: {{")).unwrap_or_else(|| panic!("{name} is not in themes.js"));
-            let block = &page[at..];
-            let block = &block[..block.find("\n  },").unwrap()];
-            let (ink, line) = surface(name);
-            assert!(block.contains(&format!("ink: '{}'", hex(ink))), "{name}: ink");
-            assert!(block.contains(&format!("line: '{}'", hex(line))), "{name}: line");
+        // what the page makes of a row of colours (tools/theme-test.mjs holds the page to the same list)
+        let list: serde_json::Value = serde_json::from_str(include_str!("../../tools/surfaces.json")).unwrap();
+        let rows = list.as_array().unwrap();
+        assert!(rows.len() > 20);
+        for row in rows {
+            let colour = row["colour"].as_str().unwrap();
+            let light = u8::try_from(row["light"].as_u64().unwrap()).unwrap();
+            let (ink, line) = surface(colour, light);
+            for (name, ours) in [("ink", ink), ("line", line)] {
+                let theirs = bytes_of(row[name].as_str().unwrap());
+                // the last digit may round the other way
+                assert!(ours.iter().zip(theirs).all(|(a, b)| a.abs_diff(b) <= 1), "{colour} at {light}, {name}: {ours:?} is not {theirs:?}");
+            }
         }
-        assert_eq!(surface("lava"), surface("violet"));
+        assert_eq!(surface("lava", 0), surface("violet", 0));
     }
 
     #[test]
@@ -906,7 +998,7 @@ mod tests {
         // the falling ASCII lines are gone since 0.4.9: who had them gets the stars
         let (rain, lost) = Settings::read(r#"{ "background": "rain", "revision": 1 }"#).unwrap();
         assert_eq!((rain.background.as_str(), lost), ("sky", vec!["background"]));
-        for name in ["aurora", "silk", "marble", "ember", "tide", "haze"] {
+        for name in ["clear", "aurora", "silk", "marble", "ember", "tide", "haze"] {
             assert_eq!(Settings { background: name.into(), ..Settings::default() }.cleaned().background, name);
         }
     }
@@ -948,7 +1040,8 @@ mod tests {
             effort: "low".into(),
             ahead: false,
             background: "tide".into(),
-            theme: "gold".into(),
+            theme: "#2fa8ff".into(),
+            light: 80,
             font: "system".into(),
             tools: Tools { powershell: true, files: false, system: true, web: false },
             watch: false,
@@ -1085,7 +1178,7 @@ mod tests {
     fn the_settings_in_a_line() {
         assert_eq!(
             Settings::default().in_a_line(),
-            format!("shortcut Home, microphone key End, model claude-opus-5-5, thinking as the model does, claude's side started ahead on, background sky, colour violet, tools powershell=false files=false system=false web=true, talking in {SYSTEM_LANGUAGE}, sent after talking off, waits end when the screen is ready on, own rules none")
+            format!("shortcut Home, microphone key End, model claude-opus-5-5, thinking as the model does, claude's side started ahead on, background sky, colour violet at lightness 0, tools powershell=false files=false system=false web=true, talking in {SYSTEM_LANGUAGE}, sent after talking off, waits end when the screen is ready on, own rules none")
         );
         assert!(Settings { voice: "nl".into(), ..Settings::default() }.in_a_line().contains("web=true, talking in nl, sent after talking off, waits end"));
         assert!(Settings { auto_send: true, ..Settings::default() }.in_a_line().contains(", sent after talking on, "));
@@ -1098,7 +1191,7 @@ mod tests {
         assert!(!ruled.in_a_line().contains("Dutch"));
         assert_eq!(Settings { rules: "x".into(), ..Settings::default() }.rules_in_a_word(), "1 character");
         let own = Settings { effort: "low".into(), ahead: false, tools: Tools { files: true, ..Tools::default() }, ..Settings::default() };
-        assert!(own.in_a_line().contains("thinking low, claude's side started ahead off, background sky, colour violet, tools powershell=false files=true system=false web=true,"));
+        assert!(own.in_a_line().contains("thinking low, claude's side started ahead off, background sky, colour violet at lightness 0, tools powershell=false files=true system=false web=true,"));
         let offline = Settings { tools: Tools::NONE, ..Settings::default() };
         assert!(offline.in_a_line().contains("system=false web=false,"));
     }
