@@ -17,6 +17,9 @@ const SHAPES = {
   stop: 'M5.5 5.5h5v5h-5Z',
   // a step of connecting 1Password that is done
   check: 'M3.75 8.25 6.5 11l5.75-6',
+  // a pinned task, and changing one
+  pin: 'M5.75 2.5h4.5M6.5 2.5v3.75L4.5 9.25h7l-2-3V2.5M8 9.25v4.25',
+  edit: 'M3 13l.5-2.75 7-7 2.25 2.25-7 7ZM9.25 4.5l2.25 2.25',
 };
 
 /** icon('send'): decoration only, so the button around it carries the name. */

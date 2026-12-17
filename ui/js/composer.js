@@ -1,4 +1,4 @@
-import { h } from './dom.js';
+import { h, keysName } from './dom.js';
 import { icon } from './icons.js';
 import { MODELS, modelName } from './models.js';
 import { spoken } from './voice.js';
@@ -163,7 +163,7 @@ export function composer(ctx, { placeholder, send }) {
     const live = stage === 'opening' || stage === 'listening';
     // the microphone key does what the button does
     const key = ctx.settings.mic_key;
-    mic.title = key && (idle || live) ? `${MIC[stage]} (${key})` : MIC[stage];
+    mic.title = key && (idle || live) ? `${MIC[stage]} (${keysName(key)})` : MIC[stage];
     mic.setAttribute('aria-label', MIC[stage]);
     mic.setAttribute('aria-pressed', String(live));
     mic.disabled = stage === 'writing';
@@ -436,7 +436,7 @@ export function composer(ctx, { placeholder, send }) {
   // the grey copy scrolls with the text it lies over
   input.addEventListener('scroll', () => { ghost.scrollTop = input.scrollTop; });
   input.addEventListener('keydown', (event) => {
-    if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+    if (event.key === 'Enter' && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
       event.preventDefault();
       submit();
     }

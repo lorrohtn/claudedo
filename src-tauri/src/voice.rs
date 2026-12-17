@@ -78,7 +78,19 @@ const LONGEST_PART: usize = 1_200;
 /// What goes along to whisper as what was said just before, in characters at the most.
 const PROMPT_CHARS: usize = 200;
 
+#[cfg(windows)]
 const NOTHING_HEARD: &str = "Nothing was heard. Check that the microphone is not muted, and that Windows lets desktop apps use it (Settings, Privacy & security, Microphone).";
+#[cfg(not(windows))]
+const NOTHING_HEARD: &str = "Nothing was heard. Check that the microphone is not muted, and that macOS lets ClaudeDo use it (System Settings, Privacy & Security, Microphone).";
+/// macOS: the user said no to the microphone, or ClaudeDo never got it. A
+/// microphone macOS keeps from ClaudeDo opens all the same, and gives only
+/// silence: so it is asked first, and once more when nothing was heard.
+#[cfg(target_os = "macos")]
+const NOT_ALLOWED: &str = "macOS does not let ClaudeDo use the microphone. Allow ClaudeDo in System Settings, Privacy & Security, Microphone, and try again.";
+/// macOS: it asked the user about the microphone while ClaudeDo listened,
+/// and the user allowed it. What came in before that was silence.
+#[cfg(target_os = "macos")]
+const JUST_ALLOWED: &str = "ClaudeDo may use the microphone now. Click the microphone again and talk.";
 const NO_MICROPHONE: &str = "No microphone was found.";
 const NO_MODEL: &str = "The speech model is missing or not complete. Install ClaudeDo again.";
 const NO_PROCESSOR: &str = "The processor of this PC is too old to write down what you say.";
@@ -227,8 +239,26 @@ fn processor_fits() -> bool {
 /// on (four fast cores and four slow ones), eleven seconds of speech: 5.6 s
 /// with two threads, 2.8 s with four, 2.6 s with eight. So four, which leaves
 /// the rest of the PC to everything else.
+#[cfg(not(target_os = "macos"))]
 fn threads() -> usize {
     thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 4)
+}
+
+/// macOS: one thread for each fast core (performance cores, as macOS calls
+/// them), and no more than eight. whisper's threads wait for each other, so
+/// one on a slow core holds all of them up. Measured on an M3 Pro (six fast
+/// cores and six slow ones), eleven seconds of speech: 2.9 s with four
+/// threads, 2.0 s with six, 1.9 s with eight, 3.2 s with twelve. An M1 to M4
+/// has four fast cores and keeps four threads.
+#[cfg(target_os = "macos")]
+fn threads() -> usize {
+    let mut fast: libc::c_int = 0;
+    let mut size = std::mem::size_of::<libc::c_int>();
+    let asked = unsafe { libc::sysctlbyname(c"hw.perflevel0.physicalcpu".as_ptr(), (&mut fast as *mut libc::c_int).cast(), &mut size, std::ptr::null_mut(), 0) };
+    match usize::try_from(fast) {
+        Ok(fast) if asked == 0 && fast > 0 => fast.min(8),
+        _ => thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 4),
+    }
 }
 
 /// The speech model among the program's own folders (engine.rs,
@@ -636,8 +666,83 @@ where
 /// Why the microphone did not open, and the most likely thing to look at: on
 /// a PC where Windows keeps the microphone from desktop apps, opening it is
 /// what fails.
+#[cfg(windows)]
 fn not_opened(why: &str) -> String {
     format!("The microphone could not be opened ({}). Check that Windows lets desktop apps use it (Settings, Privacy & security, Microphone).", why.trim().trim_end_matches('.'))
+}
+
+#[cfg(not(windows))]
+fn not_opened(why: &str) -> String {
+    format!("The microphone could not be opened ({}). Check that macOS lets ClaudeDo use it (System Settings, Privacy & Security, Microphone).", why.trim().trim_end_matches('.'))
+}
+
+/// macOS: whether ClaudeDo may use the microphone, as macOS has it written
+/// down (AVCaptureDevice). Only read: this never makes macOS ask the user.
+#[cfg(target_os = "macos")]
+mod permission {
+    use std::ffi::{c_char, c_void};
+
+    #[link(name = "AVFoundation", kind = "framework")]
+    extern "C" {
+        static AVMediaTypeAudio: *const c_void;
+    }
+
+    #[link(name = "objc", kind = "dylib")]
+    extern "C" {
+        fn objc_getClass(name: *const c_char) -> *mut c_void;
+        fn sel_registerName(name: *const c_char) -> *const c_void;
+        fn objc_msgSend();
+        fn objc_autoreleasePoolPush() -> *mut c_void;
+        fn objc_autoreleasePoolPop(pool: *mut c_void);
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub enum Microphone {
+        /// The user allowed it.
+        Allowed,
+        /// The user said no, or the Mac is managed so that it may not.
+        Refused,
+        /// Not asked yet: opening the microphone makes macOS ask.
+        NotAsked,
+    }
+
+    pub fn microphone() -> Microphone {
+        // AVAuthorizationStatus: 0 not determined, 1 restricted, 2 denied, 3 authorized
+        let status = unsafe {
+            let pool = objc_autoreleasePoolPush();
+            let class = objc_getClass(c"AVCaptureDevice".as_ptr());
+            let status = if class.is_null() {
+                0
+            } else {
+                let send: unsafe extern "C" fn(*mut c_void, *const c_void, *const c_void) -> isize = std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+                send(class, sel_registerName(c"authorizationStatusForMediaType:".as_ptr()), AVMediaTypeAudio)
+            };
+            objc_autoreleasePoolPop(pool);
+            status
+        };
+        match status {
+            3 => Microphone::Allowed,
+            1 | 2 => Microphone::Refused,
+            _ => Microphone::NotAsked,
+        }
+    }
+}
+
+/// What the user is told when the recording held nothing but silence.
+/// `asked`: macOS had not asked the user about the microphone yet when it
+/// was opened.
+#[cfg(not(target_os = "macos"))]
+fn nothing_heard(_asked: bool) -> String {
+    NOTHING_HEARD.into()
+}
+
+#[cfg(target_os = "macos")]
+fn nothing_heard(asked: bool) -> String {
+    match permission::microphone() {
+        permission::Microphone::Allowed if asked => JUST_ALLOWED.into(),
+        permission::Microphone::Allowed => NOTHING_HEARD.into(),
+        _ => NOT_ALLOWED.into(),
+    }
 }
 
 /// Open the default microphone and let its sound come in. The stream has to
@@ -675,6 +780,9 @@ struct Recorder {
     heard: Arc<Heard>,
     rate: u32,
     channels: u16,
+    /// macOS had not asked the user about the microphone yet: opening it
+    /// made macOS ask (`nothing_heard`). Never so on Windows.
+    asked: bool,
     stop: Option<mpsc::Sender<()>>,
     thread: Option<JoinHandle<()>>,
 }
@@ -682,6 +790,16 @@ struct Recorder {
 impl Recorder {
     /// Open the microphone. Comes back when sound comes in, or with why not.
     fn start() -> Result<Recorder, String> {
+        // macOS gives silence from a microphone the user said no to, as if
+        // it were open: ClaudeDo asks first, and does not open it then
+        #[cfg(target_os = "macos")]
+        let asked = match permission::microphone() {
+            permission::Microphone::Refused => return Err(NOT_ALLOWED.into()),
+            permission::Microphone::NotAsked => true,
+            permission::Microphone::Allowed => false,
+        };
+        #[cfg(not(target_os = "macos"))]
+        let asked = false;
         let heard = Arc::new(Heard {
             samples: Mutex::new(Vec::new()),
             frames: AtomicUsize::new(0),
@@ -709,7 +827,7 @@ impl Recorder {
             })
             .map_err(|e| format!("ClaudeDo could not start to listen: {e}"))?;
         match is_ready.recv_timeout(Duration::from_secs(8)) {
-            Ok(Ok((rate, channels))) => Ok(Recorder { heard, rate, channels, stop: Some(stop), thread: Some(thread) }),
+            Ok(Ok((rate, channels))) => Ok(Recorder { heard, rate, channels, asked, stop: Some(stop), thread: Some(thread) }),
             Ok(Err(why)) => {
                 let _ = thread.join();
                 Err(why)
@@ -1073,6 +1191,7 @@ fn write_down(take: Take, halt: &AtomicBool) -> Result<Option<String>, String> {
     let Take { recorder, live, language } = take;
     // the writer stops what it is doing; what it had not finished is part of the rest
     live.ending.store(true, Ordering::Relaxed);
+    let asked = recorder.asked;
     let (sound, rate, broken) = recorder.finish();
     let seconds = sound.0.len() as f32 / rate as f32;
     let begun = Instant::now();
@@ -1130,7 +1249,7 @@ fn write_down(take: Take, halt: &AtomicBool) -> Result<Option<String>, String> {
     log::line(&format!("voice: nothing was heard in {seconds:.1} s"));
     Err(match broken {
         Some(why) => format!("The microphone stopped: {why}"),
-        None => NOTHING_HEARD.into(),
+        None => nothing_heard(asked),
     })
 }
 
@@ -1400,6 +1519,24 @@ mod tests {
         assert!(short.heard.full.load(Ordering::Relaxed));
         // what came in is still counted, for the clock in the window
         assert_eq!(short.heard.frames.load(Ordering::Relaxed), 6);
+    }
+
+    /// Only read from macOS: no microphone is opened and nobody is asked.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_says_whether_the_microphone_may_be_used() {
+        let now = permission::microphone();
+        println!("the microphone: {now:?}");
+        assert_eq!(permission::microphone(), now);
+        assert_eq!(nothing_heard(false), if now == permission::Microphone::Allowed { NOTHING_HEARD } else { NOT_ALLOWED });
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn whisper_works_on_the_fast_cores_of_a_mac() {
+        let threads = threads();
+        println!("whisper works with {threads} threads");
+        assert!((1..=8).contains(&threads));
     }
 
     #[test]

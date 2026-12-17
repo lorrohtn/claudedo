@@ -25,6 +25,7 @@
   color: var(--paper);
   font: 500 13px / 18px "Inter", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
   font-synthesis: none;
+  -webkit-user-select: none;
   user-select: none;
   cursor: default;
 }

@@ -26,6 +26,14 @@
 //! and whether Enter is pressed right after the password. What the file says
 //! beside the seal is only there to be shown while the vault is locked.
 //!
+//! On macOS the seal is ChaCha20-Poly1305 under a random key of 32 bytes
+//! that is kept in the user's login Keychain (a generic password of service
+//! "com.claudedo.app", account "vault-key"), made on first use. The mark is
+//! the associated data, so a seal opens only with the same mark, as with
+//! DPAPI's entropy. The vault password works the same on top of it (PBKDF2
+//! by CommonCrypto). The key of an open vault is held XORed with a random
+//! pad of this process while it lies unused.
+//!
 //! What this does not protect against, said plainly:
 //!   - without a vault password, any program that runs as this Windows user
 //!     can ask Windows to open a sealed login
@@ -47,19 +55,23 @@
 //! vault locked, none of them can be used either.
 
 use std::collections::BTreeMap;
+#[cfg(windows)]
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+#[cfg(windows)]
 use windows::core::PCWSTR;
+#[cfg(windows)]
 use windows::Win32::Foundation::{LocalFree, HLOCAL};
+#[cfg(windows)]
 use windows::Win32::Security::Cryptography::{
     BCryptCloseAlgorithmProvider, BCryptDeriveKeyPBKDF2, BCryptGenRandom, BCryptOpenAlgorithmProvider, CryptProtectData, CryptUnprotectData, BCRYPT_ALG_HANDLE, BCRYPT_ALG_HANDLE_HMAC_FLAG,
     BCRYPT_SHA256_ALGORITHM, BCRYPT_USE_SYSTEM_PREFERRED_RNG, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
 };
-#[cfg(not(test))]
+#[cfg(all(windows, not(test)))]
 use windows::Win32::Security::Cryptography::{CryptProtectMemory, CryptUnprotectMemory, CRYPTPROTECTMEMORY_SAME_PROCESS};
 
 use crate::field::{self, No, Rule, Sight};
@@ -70,14 +82,20 @@ use crate::store::{now_ms, read_json, write_json};
 
 const STUCK: &str = "ClaudeDo's vault is in use. Try again.";
 const UNREADABLE: &str = "The vault holds a login ClaudeDo cannot read. Delete that login and add it again.";
+#[cfg(windows)]
 const NOT_OPENED: &str = "This login does not open. It was sealed by another Windows account, on another PC or under another vault password: delete it and add it again.";
+#[cfg(target_os = "macos")]
+const NOT_OPENED: &str = "This login does not open. It was sealed by another Mac user account, on another Mac, under another vault password, or ClaudeDo's key in the login Keychain is gone: delete it and add it again.";
 const CHANGED: &str = "This login was changed outside ClaudeDo, so ClaudeDo does not use it. Delete it and add it again.";
 pub(crate) const LOCKED: &str = "The vault is locked. Unlock it with the vault password first.";
 const GONE: &str = "That login is no longer in the vault.";
 const NO_ROOM: &str = "The vault is full.";
 
 pub(crate) const NOT_LINKED: &str = "1Password is not connected.";
+#[cfg(windows)]
 pub(crate) const LINK_BROKEN: &str = "The link with 1Password does not open. It was made under another Windows account, on another PC or under another vault password, or it was changed outside ClaudeDo. Disconnect 1Password and connect it again.";
+#[cfg(target_os = "macos")]
+pub(crate) const LINK_BROKEN: &str = "The link with 1Password does not open. It was made under another Mac user account, on another Mac or under another vault password, ClaudeDo's key in the login Keychain is gone, or it was changed outside ClaudeDo. Disconnect 1Password and connect it again.";
 
 /// What Claude reads where the vault is locked.
 pub(crate) const LOCKED_FOR_CLAUDE: &str = "The vault is locked. Only the user can unlock it, with the vault password, in ClaudeDo's own window; you cannot, and you do not try. Nothing was typed. Stop where the task needs a login, and say in your report that the vault has to be unlocked first.";
@@ -332,14 +350,31 @@ pub(crate) fn clean_program(text: &str) -> Result<String, String> {
     if name.is_empty() {
         return Ok(name);
     }
-    if !name.ends_with(".exe") {
-        name.push_str(".exe");
+    #[cfg(windows)]
+    {
+        if !name.ends_with(".exe") {
+            name.push_str(".exe");
+        }
+        let fine = name.len() > 4 && name.len() <= 64 && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b' '));
+        if fine {
+            Ok(name)
+        } else {
+            Err("Write the program as its file name, like mstsc.exe.".into())
+        }
     }
-    let fine = name.len() > 4 && name.len() <= 64 && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b' '));
-    if fine {
-        Ok(name)
-    } else {
-        Err("Write the program as its file name, like mstsc.exe.".into())
+    // macOS: the name of the application as the Mac shows it, such as
+    // Google Chrome, the way guard.rs reads the window in front
+    #[cfg(not(windows))]
+    {
+        if let Some(stem) = name.strip_suffix(".app") {
+            name = stem.trim_end().to_string();
+        }
+        let fine = !name.is_empty() && name.chars().count() <= 64 && name.chars().all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ' | '&' | '+'));
+        if fine {
+            Ok(name)
+        } else {
+            Err("Write the program as the name of its application, like Google Chrome.".into())
+        }
     }
 }
 
@@ -420,6 +455,7 @@ fn text(opened: &Opened) -> Result<&str, String> {
 
 // ---------------------------------------------------------------- the seal
 
+#[cfg(windows)]
 fn blob(bytes: &[u8]) -> CRYPT_INTEGER_BLOB {
     CRYPT_INTEGER_BLOB { cbData: bytes.len() as u32, pbData: bytes.as_ptr() as *mut u8 }
 }
@@ -427,6 +463,7 @@ fn blob(bytes: &[u8]) -> CRYPT_INTEGER_BLOB {
 /// Seal a value under the Windows account of the user, with `mark` mixed in:
 /// only a call that gives the same mark opens it. Windows never shows a
 /// window for it.
+#[cfg(windows)]
 fn windows_seal(plain: &[u8], mark: &[u8]) -> Result<String, String> {
     unsafe {
         let mut sealed = CRYPT_INTEGER_BLOB::default();
@@ -440,6 +477,7 @@ fn windows_seal(plain: &[u8], mark: &[u8]) -> Result<String, String> {
     }
 }
 
+#[cfg(windows)]
 fn windows_open(sealed: &str, mark: &[u8]) -> Result<Opened, String> {
     let bytes = unhex(sealed).ok_or(UNREADABLE)?;
     unsafe {
@@ -456,14 +494,180 @@ fn windows_open(sealed: &str, mark: &[u8]) -> Result<Opened, String> {
     }
 }
 
-#[cfg(not(test))]
+#[cfg(all(windows, not(test)))]
 fn seal(plain: &[u8], mark: &[u8]) -> Result<String, String> {
     windows_seal(plain, mark)
 }
 
-#[cfg(not(test))]
+#[cfg(all(windows, not(test)))]
 fn open(sealed: &str, mark: &[u8]) -> Result<Opened, String> {
     windows_open(sealed, mark)
+}
+
+/// The seal on macOS: ChaCha20-Poly1305 under the key in the login
+/// Keychain, with the mark as associated data.
+#[cfg(target_os = "macos")]
+mod keychain {
+    // the tests seal with paper: only the seal under a given key is used there
+    #![cfg_attr(test, allow(dead_code))]
+
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+    use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
+    use core_foundation::data::CFData;
+    use security_framework::item::{ItemAddOptions, ItemAddValue, ItemClass};
+    use security_framework::passwords::get_generic_password;
+
+    use super::{hex, unhex, wipe_bytes, Opened, NOT_OPENED, UNREADABLE};
+
+    const SERVICE: &str = "com.claudedo.app";
+    const ACCOUNT: &str = "vault-key";
+    const LENGTH: usize = 32;
+    const NONCE: usize = 12;
+    /// The Keychain's word for "there is no such item".
+    const NOT_FOUND: i32 = -25300;
+    /// The Keychain's word for "there is one already".
+    const DUPLICATE: i32 = -25299;
+    /// How long a no of the Keychain (the user clicked Deny, the Keychain
+    /// stayed locked) stands before it is asked again: one look at the vault
+    /// opens every login, and asks once, not once for every login.
+    const ASK_AGAIN: Duration = Duration::from_secs(5);
+
+    /// The key, once it was read in this process: the Keychain is asked once.
+    static CACHED: Mutex<Option<[u8; LENGTH]>> = Mutex::new(None);
+    /// The last no of the Keychain, and when it came.
+    static REFUSED: Mutex<Option<(Instant, String)>> = Mutex::new(None);
+
+    /// The key of the vault, from the login Keychain. Made there when there
+    /// is none at all; never when the Keychain only said no, as that would
+    /// put a new key over the one every seal was made with.
+    fn master() -> Result<Opened, String> {
+        let mut cached = CACHED.lock().unwrap_or_else(|broken| broken.into_inner());
+        if let Some(key) = cached.as_ref() {
+            return Ok(Opened(key.to_vec()));
+        }
+        let mut refused = REFUSED.lock().unwrap_or_else(|broken| broken.into_inner());
+        if let Some((_, why)) = refused.as_ref().filter(|(when, _)| when.elapsed() < ASK_AGAIN) {
+            return Err(why.clone());
+        }
+        let found = match from_keychain() {
+            Ok(found) => found,
+            Err(why) => {
+                *refused = Some((Instant::now(), why.clone()));
+                return Err(why);
+            }
+        };
+        *refused = None;
+        let mut key = [0u8; LENGTH];
+        key.copy_from_slice(&found.0);
+        *cached = Some(key);
+        wipe_bytes(&mut key);
+        Ok(found)
+    }
+
+    fn from_keychain() -> Result<Opened, String> {
+        const REFUSAL: &str = "The login Keychain did not give ClaudeDo its vault key, so no login opens for now. Nothing in the vault was changed: try again, and allow ClaudeDo when macOS asks for the Keychain";
+        let found = match get_generic_password(SERVICE, ACCOUNT) {
+            Ok(found) => Opened(found),
+            Err(e) if e.code() == NOT_FOUND => {
+                let mut fresh = Opened(vec![0u8; LENGTH]);
+                super::random(&mut fresh.0)?;
+                // only added, never written over: a key that is there by now
+                // (made in the meantime) is the one that is used
+                let added = ItemAddOptions::new(ItemAddValue::Data { class: ItemClass::generic_password(), data: CFData::from_buffer(&fresh.0) })
+                    .set_service(SERVICE)
+                    .set_account_name(ACCOUNT)
+                    .add();
+                match added {
+                    Ok(()) => {}
+                    Err(e) if e.code() == DUPLICATE => {}
+                    Err(e) => return Err(format!("The login Keychain did not keep ClaudeDo's vault key ({e}). Nothing in the vault was changed.")),
+                }
+                drop(fresh);
+                // what is there now is read back, instead of believing the write
+                Opened(get_generic_password(SERVICE, ACCOUNT).map_err(|e| format!("{REFUSAL} ({e})."))?)
+            }
+            Err(e) => return Err(format!("{REFUSAL} ({e}).")),
+        };
+        if found.0.len() != LENGTH {
+            return Err("ClaudeDo's vault key in the login Keychain is not one ClaudeDo made. Nothing was sealed or opened.".into());
+        }
+        Ok(found)
+    }
+
+    /// What the Keychain said when it last did not give the key, while that
+    /// no still stands.
+    pub(super) fn refused() -> Option<String> {
+        let refused = REFUSED.lock().unwrap_or_else(|broken| broken.into_inner());
+        refused.as_ref().filter(|(when, _)| when.elapsed() < ASK_AGAIN).map(|(_, why)| why.clone())
+    }
+
+    fn cipher(key: &Opened) -> ChaCha20Poly1305 {
+        ChaCha20Poly1305::new(Key::from_slice(&key.0))
+    }
+
+    /// Seal a value under the key in the Keychain, with `mark` mixed in:
+    /// only a call that gives the same mark opens it. Written as hex: the
+    /// nonce, then what was sealed with its tag.
+    pub(super) fn seal(plain: &[u8], mark: &[u8]) -> Result<String, String> {
+        let key = master()?;
+        let mut nonce = [0u8; NONCE];
+        super::random(&mut nonce)?;
+        let sealed = cipher(&key).encrypt(Nonce::from_slice(&nonce), Payload { msg: plain, aad: mark }).map_err(|_| "macOS could not seal the login.".to_string())?;
+        let mut whole = nonce.to_vec();
+        whole.extend_from_slice(&sealed);
+        Ok(hex(&whole))
+    }
+
+    pub(super) fn open(sealed: &str, mark: &[u8]) -> Result<Opened, String> {
+        let bytes = unhex(sealed).ok_or(UNREADABLE)?;
+        if bytes.len() < NONCE + 16 {
+            return Err(NOT_OPENED.into());
+        }
+        // a Keychain that said no is said as such: the login itself is not broken
+        let key = master()?;
+        let (nonce, body) = bytes.split_at(NONCE);
+        cipher(&key).decrypt(Nonce::from_slice(nonce), Payload { msg: body, aad: mark }).map(Opened).map_err(|_| NOT_OPENED.to_string())
+    }
+
+    /// The same seal under a key that is given, for the tests: they never
+    /// touch the Keychain.
+    #[cfg(test)]
+    pub(super) fn seal_with(key: &Opened, nonce: &[u8; NONCE], plain: &[u8], mark: &[u8]) -> Vec<u8> {
+        let mut whole = nonce.to_vec();
+        whole.extend(cipher(key).encrypt(Nonce::from_slice(nonce), Payload { msg: plain, aad: mark }).unwrap());
+        whole
+    }
+
+    #[cfg(test)]
+    pub(super) fn open_with(key: &Opened, whole: &[u8], mark: &[u8]) -> Option<Vec<u8>> {
+        let (nonce, body) = whole.split_at(NONCE);
+        cipher(key).decrypt(Nonce::from_slice(nonce), Payload { msg: body, aad: mark }).ok()
+    }
+}
+
+#[cfg(all(target_os = "macos", not(test)))]
+fn seal(plain: &[u8], mark: &[u8]) -> Result<String, String> {
+    keychain::seal(plain, mark)
+}
+
+#[cfg(all(target_os = "macos", not(test)))]
+fn open(sealed: &str, mark: &[u8]) -> Result<Opened, String> {
+    keychain::open(sealed, mark)
+}
+
+/// Why no login opens right now, when the login Keychain did not give the
+/// key: shown above the logins, so they are not taken for broken.
+#[cfg(all(target_os = "macos", not(test)))]
+fn keychain_refused() -> Option<String> {
+    keychain::refused()
+}
+
+#[cfg(not(all(target_os = "macos", not(test))))]
+fn keychain_refused() -> Option<String> {
+    None
 }
 
 /// The tests do not call Windows' data protection. They seal with paper: it
@@ -581,6 +785,7 @@ fn tie_head(tied: &Tied, door: &Door) -> TieHead {
 
 // ---------------------------------------------------------------- the vault password
 
+#[cfg(windows)]
 fn random(bytes: &mut [u8]) -> Result<(), String> {
     unsafe { BCryptGenRandom(None, bytes, BCRYPT_USE_SYSTEM_PREFERRED_RNG) }.ok().map_err(|e| format!("Windows gave no random numbers: {e}"))
 }
@@ -588,6 +793,7 @@ fn random(bytes: &mut [u8]) -> Result<(), String> {
 /// The key a vault password stands for: PBKDF2 with HMAC-SHA256, worked out
 /// by Windows' own cryptography. The same password, salt and number of
 /// rounds give the same key on any PC.
+#[cfg(windows)]
 fn derive(password: &str, salt: &[u8], rounds: u32) -> Result<Opened, String> {
     const FAILED: &str = "Windows could not work out the key of the vault password";
     let mut key = Opened(vec![0u8; KEY]);
@@ -597,6 +803,39 @@ fn derive(password: &str, salt: &[u8], rounds: u32) -> Result<Opened, String> {
         let made = BCryptDeriveKeyPBKDF2(hash, Some(password.as_bytes()), Some(salt), u64::from(rounds), &mut key.0, 0);
         let _ = BCryptCloseAlgorithmProvider(hash, 0);
         made.ok().map_err(|e| format!("{FAILED}: {e}"))?;
+    }
+    Ok(key)
+}
+
+#[cfg(target_os = "macos")]
+fn random(bytes: &mut [u8]) -> Result<(), String> {
+    security_framework::random::SecRandom::default().copy_bytes(bytes).map_err(|e| format!("macOS gave no random numbers: {e}"))
+}
+
+/// The key a vault password stands for: PBKDF2 with HMAC-SHA256, worked out
+/// by CommonCrypto, which is part of macOS. The same password, salt and
+/// number of rounds give the same key as on Windows.
+#[cfg(target_os = "macos")]
+fn derive(password: &str, salt: &[u8], rounds: u32) -> Result<Opened, String> {
+    const PBKDF2: u32 = 2; // kCCPBKDF2
+    const HMAC_SHA256: u32 = 3; // kCCPRFHmacAlgSHA256
+    extern "C" {
+        fn CCKeyDerivationPBKDF(
+            algorithm: u32,
+            password: *const u8,
+            password_len: usize,
+            salt: *const u8,
+            salt_len: usize,
+            prf: u32,
+            rounds: u32,
+            derived: *mut u8,
+            derived_len: usize,
+        ) -> i32;
+    }
+    let mut key = Opened(vec![0u8; KEY]);
+    let made = unsafe { CCKeyDerivationPBKDF(PBKDF2, password.as_ptr(), password.len(), salt.as_ptr(), salt.len(), HMAC_SHA256, rounds, key.0.as_mut_ptr(), key.0.len()) };
+    if made != 0 {
+        return Err(format!("macOS could not work out the key of the vault password (error {made})"));
     }
     Ok(key)
 }
@@ -619,20 +858,50 @@ fn key_of(lock: &Lock, password: &str) -> Result<Option<Opened>, String> {
         return Err(NOT_OURS.into());
     }
     let key = derive(password, &salt, lock.rounds)?;
-    let right = open(&lock.check, &mark2(Some(&key)).0).is_ok_and(|opened| opened.0 == CHECK);
+    let right = match open(&lock.check, &mark2(Some(&key)).0) {
+        Ok(opened) => opened.0 == CHECK,
+        Err(why) if why == NOT_OPENED || why == UNREADABLE => false,
+        // the Keychain said no (macOS): that says nothing about the password
+        Err(why) => return Err(why),
+    };
     Ok(right.then_some(key))
 }
 
 /// Have Windows wrap the key for this process alone, in place, for as long
 /// as it lies unused. False: Windows did not, and the key stays as it is.
-#[cfg(not(test))]
+#[cfg(all(windows, not(test)))]
 fn wrap(key: &mut [u8]) -> bool {
     unsafe { CryptProtectMemory(key.as_mut_ptr() as *mut c_void, key.len() as u32, CRYPTPROTECTMEMORY_SAME_PROCESS).is_ok() }
 }
 
-#[cfg(not(test))]
+#[cfg(all(windows, not(test)))]
 fn unwrap(key: &mut [u8]) -> bool {
     unsafe { CryptUnprotectMemory(key.as_mut_ptr() as *mut c_void, key.len() as u32, CRYPTPROTECTMEMORY_SAME_PROCESS).is_ok() }
+}
+
+/// macOS has no CryptProtectMemory: the key is XORed with a pad of random
+/// bytes made once in this process, so it does not lie in memory as itself.
+#[cfg(all(target_os = "macos", not(test)))]
+fn pad() -> Option<&'static [u8; KEY]> {
+    static PAD: std::sync::OnceLock<Option<[u8; KEY]>> = std::sync::OnceLock::new();
+    PAD.get_or_init(|| {
+        let mut pad = [0u8; KEY];
+        random(&mut pad).ok().map(|_| pad)
+    })
+    .as_ref()
+}
+
+#[cfg(all(target_os = "macos", not(test)))]
+fn wrap(key: &mut [u8]) -> bool {
+    let Some(pad) = pad() else { return false };
+    key.iter_mut().zip(pad.iter().cycle()).for_each(|(byte, mask)| *byte ^= mask);
+    true
+}
+
+#[cfg(all(target_os = "macos", not(test)))]
+fn unwrap(key: &mut [u8]) -> bool {
+    // XOR is its own undoing
+    wrap(key)
 }
 
 #[cfg(test)]
@@ -890,7 +1159,7 @@ fn shown(login: &Login, door: &Door, used: &BTreeMap<String, Used>) -> LoginHead
 /// Why a login was not typed, as a sentence for Claude.
 fn refusal(no: &No, rule: &Rule) -> String {
     match no {
-        No::Keeper => "Nothing was typed: 1Password, or the Windows Hello prompt it asks the user with, had the keyboard. A login is never typed there. Wait until the user is done with it, click the right field again, look at the screen and call type_login once more.".to_string(),
+        No::Keeper => "Nothing was typed: 1Password, or the Windows Hello prompt it asks the user with, had the keyboard. A login is never typed there. Wait until the user is done with it, click the right field again, look at the screen and call type_login once more.".replace("Windows Hello", onepass::HELLO),
         No::Program(Some(program)) => format!("The user allows this login only in {}, and the window in front belongs to {program}. Nothing was typed. Bring the right window to the front first.", rule.only_in),
         No::Program(None) => format!("The user allows this login only in {}, and ClaudeDo cannot tell which program is in front. Nothing was typed.", rule.only_in),
         No::Title => format!(
@@ -1253,7 +1522,7 @@ impl Vault {
             has_password: kept.lock.is_some(),
             open: !matches!(door, Door::Shut),
             logins: kept.logins.iter().map(|login| shown(login, &door, &used)).collect(),
-            problem: lost.then(|| "The vault file no longer has the vault password you unlocked it with: it was changed outside ClaudeDo.".to_string()),
+            problem: lost.then(|| "The vault file no longer has the vault password you unlocked it with: it was changed outside ClaudeDo.".to_string()).or_else(keychain_refused),
             one_password: if whole { kept.onepassword.as_ref().map(|tied| tie_head(tied, &door)) } else { None },
         }
     }
@@ -1523,7 +1792,7 @@ impl Vault {
             .iter()
             .find(|login| same_name(&login.name, &wanted))
             .ok_or_else(|| "There is no login with that name in the vault. list_logins gives the names; only the user can add one.".to_string())?;
-        unseal(login, &door).map_err(|_| NOT_FOR_CLAUDE.to_string())
+        unseal(login, &door).map_err(|why| if why == CHANGED || why == NOT_OPENED || why == UNREADABLE { NOT_FOR_CLAUDE.to_string() } else { why })
     }
 
     fn note_use(&self, id: &str, program: Option<&str>) {
@@ -1641,6 +1910,10 @@ pub(crate) fn type_out(login: &Typable, password: bool, enter: bool, hands: &key
 
 #[cfg(test)]
 mod tests {
+    /// how a program a login is tied to is kept: a file name on Windows,
+    /// the name of the application on a Mac
+    const MSTSC: &str = if cfg!(windows) { "mstsc.exe" } else { "mstsc" };
+
     use super::*;
 
     #[test]
@@ -1667,7 +1940,10 @@ mod tests {
     fn a_program_is_a_file_name() {
         assert_eq!(clean_program(""), Ok(String::new()));
         assert_eq!(clean_program("  MSTSC.exe "), Ok("mstsc.exe".to_string()));
+        #[cfg(windows)]
         assert_eq!(clean_program("putty"), Ok("putty.exe".to_string()));
+        #[cfg(not(windows))]
+        assert_eq!(clean_program("Google Chrome.app"), Ok("google chrome".to_string()));
         assert!(clean_program("C:\\Windows\\mstsc.exe").is_err());
         assert!(clean_program("..\\x.exe").is_err());
         assert!(clean_program(&format!("{}.exe", "a".repeat(64))).is_err());
@@ -1723,6 +1999,24 @@ mod tests {
         // another password, another salt or another number of rounds: another key
         assert_ne!(hex(&derive("Password", b"salt", 4096).unwrap().0), key(4096));
         assert_ne!(hex(&derive("password", b"salu", 4096).unwrap().0), key(4096));
+    }
+
+    /// The seal of macOS, under a key that is given: it opens only with the
+    /// same key and the same mark, and a changed byte does not open at all.
+    /// The Keychain is not touched.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_mac_seal_opens_only_with_its_key_and_its_mark() {
+        let key = Opened(vec![7u8; KEY]);
+        let other = Opened(vec![8u8; KEY]);
+        let sealed = keychain::seal_with(&key, &[1u8; 12], b"p@ss w0rd", MARK2);
+        assert_eq!(sealed.len(), 12 + 9 + 16);
+        assert_eq!(keychain::open_with(&key, &sealed, MARK2).unwrap(), b"p@ss w0rd");
+        assert_eq!(keychain::open_with(&key, &sealed, MARK_1P), None);
+        assert_eq!(keychain::open_with(&other, &sealed, MARK2), None);
+        let mut changed = sealed.clone();
+        changed[20] ^= 1;
+        assert_eq!(keychain::open_with(&key, &changed, MARK2), None);
     }
 
     #[test]
@@ -1784,7 +2078,7 @@ mod tests {
         let names: Vec<&str> = state.logins.iter().map(|login| login.name.as_str()).collect();
         assert_eq!(names, ["lab servers", "vortex"]);
         let far = &state.logins[1];
-        assert_eq!((far.only_in.as_str(), far.title_has.as_str(), far.enter, far.broken), ("mstsc.exe", "Vortex", false, false));
+        assert_eq!((far.only_in.as_str(), far.title_has.as_str(), far.enter, far.broken), (MSTSC, "Vortex", false, false));
         assert!(state.logins[0].enter);
         // neither a user name nor a password stands in the file
         let text = file(&dir);
@@ -1817,7 +2111,7 @@ mod tests {
         // where it may be typed
         vault.update(&id, &Change { only_in: "chrome", title_has: "vcenter", enter: false, secret: None }).unwrap();
         let record = vault.fetch("lab servers").unwrap();
-        assert_eq!((record.only_in(), record.title_has(), record.enter()), ("chrome.exe", "vcenter", false));
+        assert_eq!((record.only_in(), record.title_has(), record.enter()), (if cfg!(windows) { "chrome.exe" } else { "chrome" }, "vcenter", false));
         assert_eq!((record.user(), record.secret()), ("ops@lab", "p@ss w0rd!é€"));
         drop(record);
         // a new password, the user name stays
@@ -1856,7 +2150,7 @@ mod tests {
         let state = vault.state();
         assert!(state.has_password && !state.open);
         assert_eq!(state.logins.len(), 2);
-        assert_eq!((state.logins[1].only_in.as_str(), state.logins[1].title_has.as_str()), ("mstsc.exe", "Vortex"));
+        assert_eq!((state.logins[1].only_in.as_str(), state.logins[1].title_has.as_str()), (MSTSC, "Vortex"));
         assert_eq!(vault.fetch("vortex").err().unwrap(), LOCKED_FOR_CLAUDE);
         assert_eq!(vault.told(), Err(LOCKED_FOR_CLAUDE.to_string()));
         assert_eq!(vault.add(&NewLogin { name: "third", ..LAB }), Err(LOCKED.to_string()));
@@ -1903,7 +2197,7 @@ mod tests {
         write(&edited);
         let state = vault.state();
         assert!(state.logins[0].enter && state.logins[0].only_in.is_empty());
-        assert_eq!(state.logins[1].only_in, "mstsc.exe");
+        assert_eq!(state.logins[1].only_in, MSTSC);
         let record = vault.fetch("lab servers").unwrap();
         assert!(record.enter() && record.only_in().is_empty());
         drop(record);
@@ -1982,7 +2276,7 @@ mod tests {
         vault.update(&id, &Change { only_in: "", title_has: "", enter: false, secret: None }).unwrap();
         vault.update(&id, &Change { only_in: "putty", title_has: "", enter: true, secret: None }).unwrap();
         let record = vault.fetch("anywhere").unwrap();
-        assert!(record.only_in() == "putty.exe" && record.enter() && record.secret() == "typed anywhere");
+        assert!(record.only_in() == if cfg!(windows) { "putty.exe" } else { "putty" } && record.enter() && record.secret() == "typed anywhere");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -2035,7 +2329,7 @@ mod tests {
         vault.add(&LAB).unwrap();
         vault.add(&FAR).unwrap();
         let told = vault.told().unwrap();
-        assert_eq!(told, "Logins in the vault: \"lab servers\", \"vortex\" (only in mstsc.exe, only in a window with \"Vortex\" in its title).");
+        assert_eq!(told, format!("Logins in the vault: \"lab servers\", \"vortex\" (only in {MSTSC}, only in a window with \"Vortex\" in its title)."));
         for secret in ["ops@lab", "p@ss", "adm-jan", "S3cret"] {
             assert!(!told.contains(secret));
         }
@@ -2071,6 +2365,7 @@ mod tests {
 
     /// Asks Windows to seal and open a value, so it only runs when asked for
     /// by name: `cargo test -- --ignored a_value_survives_the_seal`.
+    #[cfg(windows)]
     #[test]
     #[ignore = "calls Windows' data protection"]
     fn a_value_survives_the_seal() {
@@ -2087,6 +2382,27 @@ mod tests {
         let mut broken = sealed.clone();
         broken.replace_range(40..42, if &sealed[40..42] == "00" { "01" } else { "00" });
         assert!(windows_open(&broken, &mark.0).is_err());
+    }
+
+    /// The same with the seal of macOS, under the key in the login Keychain
+    /// (made there when there is none): `cargo test -- --ignored a_value_survives_the_mac_seal`.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "uses the login Keychain"]
+    fn a_value_survives_the_mac_seal() {
+        let key = derive("correct horse", b"0123456789abcdef", 1000).unwrap();
+        let mark = mark2(Some(&key));
+        let sealed = keychain::seal("p@ss w0rd!é€".as_bytes(), &mark.0).unwrap();
+        assert!(!sealed.contains("p@ss"));
+        assert_eq!(keychain::open(&sealed, &mark.0).unwrap().0, "p@ss w0rd!é€".as_bytes());
+        // not without the key, and not with the key of another password
+        assert!(keychain::open(&sealed, &mark2(None).0).is_err());
+        let other = derive("correct hors", b"0123456789abcdef", 1000).unwrap();
+        assert!(keychain::open(&sealed, &mark2(Some(&other)).0).is_err());
+        // a seal that was tampered with does not open
+        let mut broken = sealed.clone();
+        broken.replace_range(40..42, if &sealed[40..42] == "00" { "01" } else { "00" });
+        assert!(keychain::open(&broken, &mark.0).is_err());
     }
 
     fn work_link() -> onepass::Link {

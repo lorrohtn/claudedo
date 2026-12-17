@@ -7,3 +7,6 @@
 /src-tauri/voice/*.bin
 # installers, attached to a GitHub release instead
 /release/
+# built by build.rs on macOS from engine/mac-helper.swift
+/engine/bin/
+.DS_Store

@@ -14,7 +14,9 @@
 //                          (in both the made-up vault password is: correct horse)
 //   ?vault=empty           no logins and no vault password
 //   ?vault=unreadable      the vault file cannot be read
-//   ?theme=gold            the window in another colour (violet, blue, aqua, green, gold, rose)
+//   ?theme=2fa8ff          the window in another colour (rrggbb, or an old name: violet, blue, aqua, green, gold, rose)
+//   ?light=80              how light the window is: 0 dark (the default) to 100 light
+//   ?background=clear      another background
 //   ?voice=none            there is no microphone
 //   ?voice=silent          the microphone hears nothing
 //   ?onepassword=none      the 1Password CLI is not on this PC (the default)
@@ -197,14 +199,18 @@ const later = (value, ms) => new Promise((resolve) => { setTimeout(() => resolve
 
 export function createPreview() {
   const chats = seed(Date.now());
+  // one pinned task, as a user would have it
+  const pins = [{ id: '1', name: 'Self assessments', text: 'Open the Claude app, open the chat "Self assessments" and follow what it says: open the dashboards from CtrlTab, log in, and take a screenshot of each.', createdAt: Date.now() }];
   const settings = {
     hotkey: 'Home',
     mic_key: 'End',
     model: 'claude-opus-5-5',
     effort: '',
     ahead: true,
-    background: 'sky',
-    theme: new URLSearchParams(window.location.search).get('theme') || 'violet',
+    background: new URLSearchParams(window.location.search).get('background') || 'sky',
+    theme: (new URLSearchParams(window.location.search).get('theme') || 'violet').replace(/^(?=[0-9a-f]{6}$)/, '#'),
+    light: Number(new URLSearchParams(window.location.search).get('light')) || 0,
+    font: 'dyslexic',
     tools: { powershell: false, files: false, system: false, web: true },
     watch: true,
     rules: '',
@@ -447,6 +453,29 @@ export function createPreview() {
   });
 
   const commands = {
+    list_pins: () => pins.map((pin) => ({ ...pin })),
+
+    save_pin({ id, name, text }) {
+      const tidy = String(name ?? '').split(/\s+/).filter(Boolean).join(' ');
+      const word = tidy.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '-').replace(/^-+|-+$/g, '');
+      if (!word) throw new Error('Give the task a name, with at least one letter or digit.');
+      if (!String(text ?? '').trim()) throw new Error('Write what Claude should do.');
+      const same = (one) => one.name.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '-').replace(/^-+|-+$/g, '') === word;
+      if (pins.some((one) => one.id !== id && same(one))) throw new Error(`There already is a task called /${word}. Pick another name.`);
+      if (id) Object.assign(pins.find((one) => one.id === id) ?? {}, { name: tidy, text: text.trim() });
+      else pins.push({ id: String(Date.now()), name: tidy, text: text.trim(), createdAt: Date.now() });
+      emit({ type: 'pins' });
+      return pins.map((pin) => ({ ...pin }));
+    },
+
+    delete_pin({ id }) {
+      const at = pins.findIndex((one) => one.id === id);
+      if (at < 0) throw new Error('That task is no longer pinned.');
+      pins.splice(at, 1);
+      emit({ type: 'pins' });
+      return pins.map((pin) => ({ ...pin }));
+    },
+
     list_chats: () => chats
       .map(({ id, title, createdAt, updatedAt }) => ({ id, title, createdAt, updatedAt }))
       .sort((a, b) => b.updatedAt - a.updatedAt),
@@ -571,8 +600,10 @@ export function createPreview() {
         effort: ['low', 'medium', 'high'].includes(next.effort) ? next.effort : '',
         ahead: next.ahead !== false,
         background: next.background,
-        // one of the six the program knows, or violet
-        theme: ['violet', 'blue', 'aqua', 'green', 'gold', 'rose'].includes(next.theme) ? next.theme : 'violet',
+        // a colour as the program takes it, or violet
+        theme: /^(#[0-9a-f]{6}|violet|blue|aqua|green|gold|rose)$/.test(next.theme) ? next.theme : 'violet',
+        light: Number.isInteger(next.light) && next.light >= 0 && next.light <= 100 ? next.light : 0,
+        font: ['dyslexic', 'inter', 'system'].includes(next.font) ? next.font : 'dyslexic',
         tools: { ...settings.tools, ...next.tools },
         watch: next.watch !== false,
         // as the program keeps them: line ends of one kind, nothing around the text, 4000 characters at most

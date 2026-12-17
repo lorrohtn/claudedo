@@ -62,10 +62,15 @@
 //! few lines, and the note on the screen says which step Claude is at.
 
 use std::collections::HashMap;
+#[cfg(windows)]
 use std::ffi::c_void;
 use std::io::{BufRead, BufReader, Read, Write};
+#[cfg(windows)]
 use std::os::windows::io::AsRawHandle;
+#[cfg(windows)]
 use std::os::windows::process::CommandExt;
+#[cfg(unix)]
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -75,8 +80,11 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde_json::{json, Value};
 use tauri::{AppHandle, Manager};
+#[cfg(windows)]
 use windows::core::PCWSTR;
+#[cfg(windows)]
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
+#[cfg(windows)]
 use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
@@ -88,9 +96,28 @@ use crate::store::{Item, Settings, Tools};
 use crate::{guard, hotkeys, keys, log, onepass, vault, veil, watch, Shared};
 
 /// Start a console program without a console window.
+#[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// Start a console program in a console window of its own.
+#[cfg(windows)]
 const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+
+/// How a helper program is started: on Windows without a console window; on
+/// macOS there is no console window to keep away.
+trait Quiet {
+    fn quiet(&mut self) -> &mut Self;
+}
+
+impl Quiet for Command {
+    #[cfg(windows)]
+    fn quiet(&mut self) -> &mut Self {
+        self.creation_flags(CREATE_NO_WINDOW)
+    }
+    #[cfg(not(windows))]
+    fn quiet(&mut self) -> &mut Self {
+        self
+    }
+}
 
 /// How long ClaudeDo lets go of the Esc key when Claude presses Esc itself, at
 /// the most. It lets go at the script's word that the press comes now, and
@@ -166,10 +193,38 @@ fn is_file(path: PathBuf) -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
+#[cfg(windows)]
 fn home() -> Option<PathBuf> {
     std::env::var_os("USERPROFILE").map(PathBuf::from)
 }
 
+#[cfg(not(windows))]
+fn home() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(PathBuf::from)
+}
+
+/// Node.js on a Mac. A program started from the Finder or the Dock does not
+/// get the PATH of the user's shell, so the usual places are looked at too.
+#[cfg(not(windows))]
+fn find_node() -> Option<PathBuf> {
+    let on_path = std::env::var_os("PATH").and_then(|path| std::env::split_paths(&path).map(|dir| dir.join("node")).find(|file| file.is_file()));
+    let usual = ["/opt/homebrew/bin/node", "/usr/local/bin/node"].into_iter().map(PathBuf::from).find(|file| file.is_file());
+    // nvm, volta and the like put it under the home folder
+    let managed = || {
+        let home = home()?;
+        let volta = home.join(".volta/bin/node");
+        if volta.is_file() {
+            return Some(volta);
+        }
+        let nvm = home.join(".nvm/versions/node");
+        let mut versions: Vec<PathBuf> = std::fs::read_dir(nvm).ok()?.flatten().map(|entry| entry.path().join("bin/node")).filter(|file| file.is_file()).collect();
+        versions.sort();
+        versions.pop()
+    };
+    on_path.or(usual).or_else(managed)
+}
+
+#[cfg(windows)]
 fn find_node() -> Option<PathBuf> {
     let on_path = std::env::var_os("PATH").and_then(|path| std::env::split_paths(&path).map(|dir| dir.join("node.exe")).find(|file| file.is_file()));
     on_path.or_else(|| is_file(PathBuf::from(std::env::var_os("ProgramFiles")?).join("nodejs").join("node.exe")))
@@ -210,16 +265,38 @@ impl Parts {
         let folder = find_folder(app);
         let modules = folder.as_ref().map(|dir| dir.join("node_modules").join("@anthropic-ai"));
         let sdk = modules.as_ref().is_some_and(|dir| dir.join("claude-agent-sdk").join("package.json").is_file());
-        let own = modules.and_then(|dir| is_file(dir.join("claude-agent-sdk-win32-x64").join("claude.exe")));
         let local = home().map(|dir| dir.join(".local").join("bin"));
+        #[cfg(windows)]
+        let (own, theirs, engine) = (
+            modules.and_then(|dir| is_file(dir.join("claude-agent-sdk-win32-x64").join("claude.exe"))),
+            local.clone().and_then(|dir| is_file(dir.join("claude.exe"))),
+            local.and_then(|dir| is_file(dir.join("windows-mcp.exe"))),
+        );
+        // On a Mac the eyes and the mouse are ClaudeDo's own: mac-mcp.mjs in
+        // the engine folder, with its native half bin/mac-helper.
+        #[cfg(not(windows))]
+        let (own, theirs, engine) = (
+            modules.and_then(|dir| {
+                let arch = if cfg!(target_arch = "aarch64") { "arm64" } else { "x64" };
+                is_file(dir.join(format!("claude-agent-sdk-darwin-{arch}")).join("claude"))
+            }),
+            local.and_then(|dir| is_file(dir.join("claude"))),
+            folder.as_ref().filter(|dir| dir.join("bin").join("mac-helper").is_file()).and_then(|dir| is_file(dir.join("mac-mcp.mjs"))),
+        );
         let claude_own = own.is_some();
+        // macOS: the download brings its own Node.js in engine/bin/node, so
+        // that nothing has to be installed beside ClaudeDo
+        #[cfg(not(windows))]
+        let node = folder.as_ref().and_then(|dir| is_file(dir.join("bin").join("node"))).or_else(find_node);
+        #[cfg(windows)]
+        let node = find_node();
         Self {
-            node: find_node(),
+            node,
             folder,
             sdk,
-            claude: own.or_else(|| is_file(local.clone()?.join("claude.exe"))),
+            claude: own.or(theirs),
             claude_own,
-            windows_mcp: local.and_then(|dir| is_file(dir.join("windows-mcp.exe"))),
+            windows_mcp: engine,
         }
     }
 
@@ -246,7 +323,10 @@ impl Parts {
             missing.push("Claude Code is not installed.".to_string());
         }
         if self.windows_mcp.is_none() {
+            #[cfg(windows)]
             missing.push("Windows-MCP, the part that sees the screen and uses the mouse, is not installed.".to_string());
+            #[cfg(not(windows))]
+            missing.push("ClaudeDo's eyes and mouse for macOS (engine/mac-mcp.mjs and engine/bin/mac-helper) are missing from the engine folder.".to_string());
         }
         missing
     }
@@ -352,7 +432,7 @@ fn account(claude: &Path, config: &Path) -> Account {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
+        .quiet()
         .spawn();
     let Ok(mut child) = started else { return Account::default() };
     let since = Instant::now();
@@ -425,7 +505,7 @@ pub fn sign_in(app: &AppHandle, again: bool) -> Result<(), String> {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
+            .quiet()
             .spawn()
             .map_err(|e| format!("Claude Code could not be started to sign out: {e}"))?;
         let since = Instant::now();
@@ -446,7 +526,41 @@ pub fn sign_in(app: &AppHandle, again: bool) -> Result<(), String> {
         };
         log::line(&format!("engine: claude code was signed out to switch accounts{how}"));
     }
+    #[cfg(windows)]
     let mut child = claude_code(&claude, &config).args(["auth", "login"]).creation_flags(CREATE_NEW_CONSOLE).spawn().map_err(|e| format!("Claude Code could not be started: {e}"))?;
+    // macOS: Claude Code's sign-in wants a terminal of its own. It opens in
+    // Terminal, where the user sees it; ClaudeDo waits for that window to
+    // close before the settings look again.
+    #[cfg(not(windows))]
+    let mut child = {
+        let quote = |text: &str| format!("'{}'", text.replace('\'', "'\\''"));
+        // /usr/bin/env, not `unset` and `NAME=value`: Terminal runs this in the
+        // user's own shell, and fish and tcsh know neither
+        let mut line = String::from("/usr/bin/env");
+        for key in KEYS_LEFT_OUT {
+            line.push_str(" -u ");
+            line.push_str(key);
+        }
+        line.push_str(&format!(" CLAUDE_CONFIG_DIR={} {} auth login; exit", quote(&config.to_string_lossy()), quote(&claude.to_string_lossy())));
+        // "opened" once the tab is there. A tab still starting its shell is not
+        // busy yet, so it gets ten seconds to become busy before the wait.
+        let script = format!("tell application \"Terminal\"\nactivate\nset t to do script {}\nlog \"opened\"\nrepeat 20 times\nif busy of t then exit repeat\ndelay 0.5\nend repeat\nrepeat while busy of t\ndelay 1\nend repeat\nend tell", serde_json::to_string(&line).unwrap_or_default());
+        let mut child = Command::new("/usr/bin/osascript").arg("-e").arg(script).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().map_err(|e| format!("Terminal could not be opened for Claude Code's sign-in: {e}"))?;
+        let mut said = lines(child.stderr.take().ok_or("Terminal could not be opened for Claude Code's sign-in.")?);
+        let first = said.next().unwrap_or_default();
+        if first != "opened" {
+            let _ = child.wait();
+            log::line(&format!("engine: terminal for the sign-in did not open: {}", clip(&first, 200)));
+            return Err(if first.contains("-1743") {
+                "ClaudeDo may not open Terminal. Allow it in System Settings, Privacy & Security, Automation: turn on Terminal under ClaudeDo. Then choose Sign in again.".into()
+            } else {
+                format!("Terminal could not be opened for Claude Code's sign-in: {}", clip(&first, 200))
+            });
+        }
+        // what osascript says later is read and left, so it never waits on a full pipe
+        std::thread::spawn(move || said.for_each(drop));
+        child
+    };
     log::line("engine: claude code's sign-in was opened");
     let app = app.clone();
     std::thread::spawn(move || {
@@ -460,11 +574,50 @@ pub fn sign_in(app: &AppHandle, again: bool) -> Result<(), String> {
 
 /// A Windows job object: a fence around a family of processes. Whatever a
 /// process inside it starts is inside it too.
+#[cfg(windows)]
 struct Job(HANDLE);
 
 // A job object is a number Windows gave out; it may be used from any thread.
+#[cfg(windows)]
 unsafe impl Send for Job {}
 
+/// macOS: the helper is started as the leader of a process group of its own
+/// (`launch`), and everything it starts is in that group. Ending the job
+/// ends the whole group, and so does letting go of it.
+#[cfg(not(windows))]
+struct Job(std::sync::atomic::AtomicI32);
+
+#[cfg(not(windows))]
+impl Job {
+    fn new() -> Result<Self, String> {
+        Ok(Self(std::sync::atomic::AtomicI32::new(0)))
+    }
+
+    fn hold(&self, child: &Child) -> Result<(), String> {
+        let id = i32::try_from(child.id()).map_err(|_| "macOS gave Claude's side an unusual process number.".to_string())?;
+        self.0.store(id, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// End every process in the group, now.
+    fn end(&self) {
+        let group = self.0.load(Ordering::SeqCst);
+        if group > 0 {
+            unsafe {
+                libc::killpg(group, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+impl Drop for Job {
+    fn drop(&mut self) {
+        self.end();
+    }
+}
+
+#[cfg(windows)]
 impl Job {
     fn new() -> Result<Self, String> {
         unsafe {
@@ -492,6 +645,7 @@ impl Job {
     }
 }
 
+#[cfg(windows)]
 impl Drop for Job {
     fn drop(&mut self) {
         unsafe {
@@ -516,8 +670,25 @@ impl Live {
             job.end();
             // the helper once more by name, in case Windows kept it out of the job
             let _ = child.kill();
+            #[cfg(not(windows))]
+            {
+                drop(job);
+                reap(child);
+            }
         }
     }
+}
+
+/// macOS: a helper that was ended is waited for, on a thread of its own, or
+/// it stays behind as a zombie until ClaudeDo quits, one for every task and
+/// every start ahead. Only once its `Job` is gone: from the wait on, its
+/// number may go to another process, and a group with that number is not
+/// ours to end.
+#[cfg(not(windows))]
+fn reap(mut child: Child) {
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
 }
 
 /// Where the thread that reads a helper's lines finds the run they are for.
@@ -564,6 +735,12 @@ impl Helper {
     fn end(mut self) {
         self.job.end();
         let _ = self.child.kill();
+        #[cfg(not(windows))]
+        {
+            let Self { job, child, .. } = self;
+            drop(job);
+            reap(child);
+        }
     }
 }
 
@@ -695,6 +872,11 @@ impl Engine {
                 if let Some((before, mut helper)) = live.family.replace((job, child)) {
                     before.end();
                     let _ = helper.kill();
+                    #[cfg(not(windows))]
+                    {
+                        drop(before);
+                        reap(helper);
+                    }
                 }
                 Ok(())
             }
@@ -765,6 +947,54 @@ fn clip(text: &str, most: usize) -> String {
 /// `watch`: the user's switch, a wait ends as soon as the screen is ready.
 /// `own`: the user's own rules, which come last and in their own words.
 fn system(switches: Tools, screens: usize, watch: bool, own: &str) -> String {
+    let rules = system_rules(switches, screens, watch, own);
+    if cfg!(target_os = "macos") {
+        for_mac(&rules)
+    } else {
+        rules
+    }
+}
+
+/// The same rules for a Mac: the keys, Spotlight and Touch ID of macOS in
+/// place of those of Windows, and nothing about Remote Desktop sessions in
+/// full screen, which ClaudeDo for macOS does not handle.
+fn for_mac(rules: &str) -> String {
+    const DROPPED: [&str; 6] = [
+        "- A window that runs as administrator",
+        "- A Remote Desktop session that fills the whole screen",
+        "- ClaudeDo puts such a session back in full screen",
+        "- A Remote Desktop window has to show the whole far screen",
+        "- Do not make a far screen fit",
+        "- With smart sizing",
+    ];
+    let mut kept: Vec<String> = Vec::new();
+    for line in rules.split('\n') {
+        if DROPPED.iter().any(|start| line.starts_with(start)) {
+            continue;
+        }
+        if line.starts_with("- The Windows key cannot be held") {
+            kept.push("- This is a Mac. Its shortcuts use cmd where Windows uses ctrl: cmd+c, cmd+v, cmd+x, cmd+a, cmd+z, cmd+f, cmd+w closes a window, cmd+q quits a program, cmd+tab switches programs. press_keys cmd+space opens Spotlight: type the name of a program or file there and press enter. The menus of the program in front are in the menu bar at the top of the screen; Snapshot lists them. Home and end are cmd+left and cmd+right in a text field.".to_string());
+            continue;
+        }
+        kept.push(line.to_string());
+    }
+    kept.join("\n")
+        .replace("a small window on the user's own Windows PC", "a small window on the user's own Mac (macOS)")
+        .replace("press_keys ctrl+v", "press_keys cmd+v")
+        .replace("such as enter, tab, esc, ctrl+c or alt+f4", "such as enter, tab, esc, cmd+c or cmd+q")
+        .replace("(press_keys ctrl+", "(press_keys cmd+")
+        .replace("open the Start menu with press_keys win, type its name with type_text, then press_keys enter", "open Spotlight with press_keys cmd+space, type its name with type_text, then press_keys enter")
+        .replace("PowerShell (run a command)", "PowerShell (run a command; on this Mac it is the zsh shell, so use macOS commands, not PowerShell)")
+        .replace("no registry, ", "")
+        .replace("Windows Hello", "Touch ID")
+        // a Mac never takes a session out of full screen or refuses the keys
+        // in one, and holds every look back the same half second (guard.rs,
+        // `front`)
+        .replace(", or the mouse and the keyboard in a Remote Desktop session it could not take out of full screen", "")
+        .replace("a good half second, and a full second when a Remote Desktop window is in front.", "a good half second.")
+}
+
+fn system_rules(switches: Tools, screens: usize, watch: bool, own: &str) -> String {
     // With more than one screen a picture of all of them is too small to
     // read: the engine fits the whole desktop into one picture of at most
     // 1920 by 1080.
@@ -783,7 +1013,7 @@ fn system(switches: Tools, screens: usize, watch: bool, own: &str) -> String {
         extra.push("FileSystem (read and write files directly)");
     }
     if switches.system {
-        extra.push("Registry and Process");
+        extra.push(if cfg!(target_os = "macos") { "Process" } else { "Registry and Process" });
     }
     let switched = if extra.is_empty() {
         "The user has switched off every direct tool: no PowerShell, no direct file access, no registry, no ending of processes, and App only to switch to a window or resize it. To start a program, do what a person does: open the Start menu with press_keys win, type its name with type_text, then press_keys enter.".to_string()
@@ -954,7 +1184,10 @@ fn plain(code: &str, message: &str, who: Option<&str>) -> String {
         "rate_limit" => format!("{account} has reached its limit for now.{said} Try again when the limit resets, or switch accounts in the settings."),
         "overloaded" | "server_error" => "Claude's servers could not take the task just now. Try again in a moment.".into(),
         "model_not_found" => "Your account does not offer the model that is picked in the settings. Pick another one.".into(),
+        #[cfg(windows)]
         "engine_failed" => "Windows-MCP, the part that sees the screen and uses the mouse, did not start. The log in ClaudeDo's folder says why.".into(),
+        #[cfg(not(windows))]
+        "engine_failed" => "ClaudeDo's eyes and mouse for macOS (mac-mcp), the part that sees the screen and uses the mouse, did not start. The log in ClaudeDo's folder says why.".into(),
         "sdk_missing" => "The Claude Agent SDK is not installed in ClaudeDo's engine folder.".into(),
         "error_max_turns" => "Claude stopped by itself: this task took more steps than one task may take.".into(),
         "error_during_execution" => "Claude's side ran into an error and ended the task. The log in ClaudeDo's folder says more.".into(),
@@ -1920,6 +2153,42 @@ fn hand_over(seat: &Mutex<Seat>, mut run: Box<Listener>, task: &Value) -> Result
     Ok(())
 }
 
+/// How Claude Code starts the engine: the eyes and the mouse.
+#[cfg(windows)]
+fn engine_server(_parts: &Parts, settings: &Settings, windows_mcp: &Path, own_name: &str) -> Value {
+    json!({
+            "command": windows_mcp.to_string_lossy(),
+            // "--transport stdio" is said out loud: the engine talks to Claude's
+            // side over its own two pipes and opens no port, also when a
+            // settings file of the engine on this PC says otherwise
+            "args": ["serve", "--transport", "stdio", "--no-control", "--tools", policy::engine_tools(settings.tools).join(",")],
+            "env": {
+                // no usage figures to the makers of the engine
+                "ANONYMIZED_TELEMETRY": "false",
+                // the engine's own take-over layer stays off: here the stop is the Esc key
+                "WINDOWS_MCP_CONTROL": "false",
+                // ClaudeDo's own window is no part of what Claude sees or works in
+                "WINDOWS_MCP_EXCLUDE_PROCESSES": own_name,
+                // no flashing frame around the screen after each picture
+                "WINDOWS_MCP_DISABLE_FLASH": "1",
+            },
+        })
+}
+
+/// macOS: ClaudeDo's own engine, mac-mcp.mjs, run by the same Node.js as the
+/// helper. It offers only the tools the user's switches allow.
+#[cfg(not(windows))]
+fn engine_server(parts: &Parts, settings: &Settings, windows_mcp: &Path, _own_name: &str) -> Value {
+    let node = parts.node.as_ref().map(|node| node.to_string_lossy().into_owned()).unwrap_or_else(|| "node".into());
+    json!({
+        "command": node,
+        "args": [windows_mcp.to_string_lossy()],
+        "env": {
+            "CLAUDEDO_TOOLS": policy::engine_tools(settings.tools).join(","),
+        },
+    })
+}
+
 /// What Claude's side is told when it is started: everything a task runs
 /// with, and not the task. Two helpers that were told the same thing are the
 /// same to a task; a helper that was told anything else is not used for it.
@@ -1949,23 +2218,7 @@ fn prepare(app: &AppHandle, settings: &Settings, parts: &Parts, windows_mcp: &Pa
         "builtin": policy::claude_code_tools(settings.tools),
         // what the engine loads without being asked, and Claude does not get to see
         "hidden": policy::hidden(),
-        "windows": {
-            "command": windows_mcp.to_string_lossy(),
-            // "--transport stdio" is said out loud: the engine talks to Claude's
-            // side over its own two pipes and opens no port, also when a
-            // settings file of the engine on this PC says otherwise
-            "args": ["serve", "--transport", "stdio", "--no-control", "--tools", policy::engine_tools(settings.tools).join(",")],
-            "env": {
-                // no usage figures to the makers of the engine
-                "ANONYMIZED_TELEMETRY": "false",
-                // the engine's own take-over layer stays off: here the stop is the Esc key
-                "WINDOWS_MCP_CONTROL": "false",
-                // ClaudeDo's own window is no part of what Claude sees or works in
-                "WINDOWS_MCP_EXCLUDE_PROCESSES": own_name,
-                // no flashing frame around the screen after each picture
-                "WINDOWS_MCP_DISABLE_FLASH": "1",
-            },
-        },
+        "windows": engine_server(parts, settings, windows_mcp, &own_name),
     })
 }
 
@@ -1976,13 +2229,18 @@ fn prepare(app: &AppHandle, settings: &Settings, parts: &Parts, windows_mcp: &Pa
 /// where the stop finds it (`Engine::attach`, `Engine::keep`) or ends it.
 fn launch(shared: &Shared, node: &Path, folder: &Path, order: &Value) -> Result<Helper, String> {
     let job = Job::new()?;
-    let mut child = Command::new(node)
+    let mut command = Command::new(node);
+    // macOS: the helper leads a process group of its own, so the stop ends
+    // everything it started (`Job`)
+    #[cfg(unix)]
+    command.process_group(0);
+    let mut child = command
         .arg(folder.join("sidecar.mjs"))
         .current_dir(folder)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .creation_flags(CREATE_NO_WINDOW)
+        .quiet()
         .spawn()
         .map_err(|e| format!("Node.js could not be started: {e}"))?;
     if let Err(why) = job.hold(&child) {
@@ -2146,6 +2404,30 @@ mod tests {
 
     const OFF: Tools = Tools::NONE;
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_rules_speak_of_a_mac_on_a_mac() {
+        let all = system(Tools { powershell: true, files: true, system: true, web: true }, 1, true, "");
+        let none = system(Tools::NONE, 1, false, "");
+        for rules in [&all, &none] {
+            assert!(rules.contains("the user's own Mac (macOS)"));
+            assert!(rules.contains("cmd+space opens Spotlight"));
+            assert!(rules.contains("press_keys cmd+v"));
+            assert!(!rules.contains("Windows PC"));
+            assert!(!rules.contains("Windows Hello"));
+            assert!(!rules.contains("smart sizing"));
+            assert!(!rules.contains("The Windows key cannot be held"));
+            assert!(!rules.contains("full screen"));
+            assert!(!rules.contains("a full second"));
+            assert!(rules.contains("Some actions ClaudeDo refuses for good: a tool the user switched off. Do not"));
+        }
+        assert!(none.contains("open Spotlight with press_keys cmd+space"));
+        assert!(all.contains("on this Mac it is the zsh shell"));
+        assert!(!all.contains("Registry"));
+    }
+
+    // Windows paths and Windows wording of the rules
+    #[cfg(windows)]
     #[test]
     fn a_program_knows_whether_it_stands_where_it_was_built() {
         assert!(stands_where_it_was_built(Path::new("C:\\code\\claudedo\\src-tauri\\target\\release\\claudedo.exe")));
@@ -2188,6 +2470,8 @@ mod tests {
         assert!(told.chars().count() < MEMORY + 400);
     }
 
+    // Windows paths and Windows wording of the rules
+    #[cfg(windows)]
     #[test]
     fn the_rules_name_what_is_switched_on() {
         let off = system(OFF, 1, true, "");
@@ -2203,6 +2487,8 @@ mod tests {
         assert!(on.contains("Every other direct tool is switched off."));
     }
 
+    // Windows paths and Windows wording of the rules
+    #[cfg(windows)]
     #[test]
     fn the_rules_name_the_web_search_only_while_it_is_switched_on() {
         let off = system(OFF, 1, true, "");
@@ -2228,6 +2514,8 @@ mod tests {
         assert!(all.ends_with("\n\nAnswer in Dutch."));
     }
 
+    // Windows paths and Windows wording of the rules
+    #[cfg(windows)]
     #[test]
     fn the_rules_say_what_happens_to_a_full_screen_remote_desktop() {
         let rules = system(OFF, 1, true, "");
@@ -2281,6 +2569,8 @@ mod tests {
         assert!(system(OFF, 3, false, own).contains("This PC has 3 screens."));
     }
 
+    // Windows paths and Windows wording of the rules
+    #[cfg(windows)]
     #[test]
     fn the_rules_say_how_a_remote_desktop_window_shows_the_whole_far_screen() {
         let rules = system(OFF, 1, true, "");

@@ -128,9 +128,16 @@ const NO_1PASSWORD: &str = "1Password is the user's own: ClaudeDo does not let y
 /// Claude does not read it: what the user copies can be a password. Putting
 /// text on it stays, and so does pasting: a paste is a key press, and the
 /// program in front takes the clipboard itself, without Claude.
+#[cfg(windows)]
 const NO_CLIPBOARD: &str = "ClaudeDo does not let you read the clipboard: what the user copies can be a password. Nothing was read. You can still put text on it (Clipboard with mode set) and paste with press_keys ctrl+v: the program in front takes it from the clipboard itself. To read text exactly, use Snapshot, or a Screenshot of that region.";
+/// On a Mac a paste is cmd+v: ctrl stays ctrl there (keys.rs).
+#[cfg(not(windows))]
+const NO_CLIPBOARD: &str = "ClaudeDo does not let you read the clipboard: what the user copies can be a password. Nothing was read. You can still put text on it (Clipboard with mode set) and paste with press_keys cmd+v: the program in front takes it from the clipboard itself. To read text exactly, use Snapshot, or a Screenshot of that region.";
 /// What Claude reads when a command or a script would reach the clipboard.
+#[cfg(windows)]
 const NO_CLIPBOARD_COMMAND: &str = "ClaudeDo does not let a command, a script or a program you start reach the clipboard. Nothing was done. Put text on it with Clipboard in mode set, and paste with press_keys ctrl+v.";
+#[cfg(not(windows))]
+const NO_CLIPBOARD_COMMAND: &str = "ClaudeDo does not let a command, a script or a program you start reach the clipboard. Nothing was done. Put text on it with Clipboard in mode set, and paste with press_keys cmd+v.";
 
 /// Does this command or script reach the clipboard? Every mention of it
 /// counts (Get-Clipboard, Set-Clipboard, the clipboard of .NET, of Windows
@@ -140,6 +147,10 @@ const NO_CLIPBOARD_COMMAND: &str = "ClaudeDo does not let a command, a script or
 fn reaches_clipboard(text: &str) -> bool {
     let lower = text.to_lowercase();
     if lower.contains("clipboard") {
+        return true;
+    }
+    // macOS's own way to it: pbpaste and pbcopy in a shell, the pasteboard of AppKit in a script
+    if cfg!(not(windows)) && ["pbpaste", "pbcopy", "pasteboard"].iter().any(|word| lower.contains(word)) {
         return true;
     }
     let chars: Vec<char> = lower.chars().collect();
@@ -274,7 +285,8 @@ pub fn judge(tool: &str, input: &Value, switches: Tools) -> Verdict {
             _ => "ClaudeDo does not let this tool run.".into(),
         });
     }
-    if name == "Scroll" && input.get("type").and_then(Value::as_str) == Some("horizontal") {
+    // on a Mac the engine scrolls sideways itself, without a key (mac-mcp.mjs)
+    if cfg!(windows) && name == "Scroll" && input.get("type").and_then(Value::as_str) == Some("horizontal") {
         // the engine holds Shift for it, and the engine does not press keys here
         return Verdict::Deny(
             "To scroll sideways the engine holds the Shift key, and keys are pressed only by ClaudeDo itself. Scroll up or down, drag the scroll bar with Move, or use press_keys with left and right.".into(),
@@ -322,10 +334,12 @@ pub fn judge(tool: &str, input: &Value, switches: Tools) -> Verdict {
             // by path runs any program with any arguments: both are the
             // user's PowerShell switch.
             _ if switches.powershell => look(),
-            _ => Verdict::Deny(
+            _ => Verdict::Deny(if cfg!(windows) {
                 "Starting a program through this tool is switched off in ClaudeDo's settings. Open it the way a person would: press_keys win for the Start menu, type its name with type_text, then press_keys enter."
-                    .into(),
-            ),
+            } else {
+                "Starting a program through this tool is switched off in ClaudeDo's settings. Open it the way a person would: press_keys cmd+space for Spotlight, type its name with type_text, then press_keys enter."
+            }
+            .into()),
         };
     }
     if !HANDS.contains(&name) {
@@ -636,8 +650,11 @@ mod tests {
             assert!(allowed(switches).contains(&"mcp__claudedo__type_text".to_string()));
             assert!(allowed(switches).contains(&"mcp__claudedo__press_keys".to_string()));
         }
-        // sideways the engine would hold Shift
+        // sideways the engine would hold Shift; on a Mac it scrolls sideways without a key
+        #[cfg(windows)]
         assert!(denied(judge("mcp__windows__Scroll", &json!({ "type": "horizontal", "direction": "left" }), ALL)));
+        #[cfg(not(windows))]
+        assert_eq!(judge("mcp__windows__Scroll", &json!({ "type": "horizontal", "direction": "left" }), ALL), Verdict::Allow { hands: true, own_esc: false });
         assert_eq!(judge("mcp__windows__Scroll", &json!({ "type": "vertical", "direction": "down" }), OFF), Verdict::Allow { hands: true, own_esc: false });
         assert_eq!(judge("mcp__windows__Scroll", &json!({ "direction": "up", "wheel_times": 3 }), OFF), Verdict::Allow { hands: true, own_esc: false });
     }
@@ -653,6 +670,8 @@ mod tests {
         assert!(denied(judge("mcp__claudedo__type_text", &json!({ "text": "" }), OFF)));
         assert!(denied(judge("mcp__claudedo__type_text", &json!({ "text": "esc\u{1b}" }), OFF)));
         assert!(denied(judge("mcp__claudedo__press_keys", &json!({}), OFF)));
+        // on a Mac win+r is cmd+r, which can be pressed
+        #[cfg(windows)]
         assert!(denied(judge("mcp__claudedo__press_keys", &json!({ "keys": "win+r" }), OFF)));
         assert!(denied(judge("mcp__claudedo__press_keys", &json!({ "keys": "enter", "times": 0 }), OFF)));
         assert!(denied(judge("mcp__claudedo__press_keys", &json!({ "keys": "enter", "times": 51 }), OFF)));
@@ -856,6 +875,11 @@ mod tests {
         }
         assert_eq!(judge("mcp__windows__FileSystem", &json!({ "mode": "write", "path": "C:\\x.ps1", "content": "gcb | Out-File y" }), ALL), Verdict::Deny(NO_CLIPBOARD_COMMAND.into()));
         assert_eq!(judge("mcp__windows__App", &json!({ "name": "powershell", "arguments": "-c gcb" }), ALL), Verdict::Deny(NO_CLIPBOARD_COMMAND.into()));
+        // nor does macOS's own way to the clipboard
+        #[cfg(not(windows))]
+        for asked in ["pbpaste", "pbpaste | head -c 100", "echo x | pbcopy", "osascript -l JavaScript -e '$.NSPasteboard.generalPasteboard'", "python3 -c 'import AppKit; AppKit.NSPasteboard.generalPasteboard()'"] {
+            assert_eq!(judge("mcp__windows__PowerShell", &json!({ "command": asked }), ALL), Verdict::Deny(NO_CLIPBOARD_COMMAND.into()), "{asked}");
+        }
         for fine in ["Get-Date", "Get-ChildItem C:\\gcbackup", "Get-Content .\\gcb.txt", "gcb-report", "clip board"] {
             assert!(!reaches_clipboard(fine), "{fine}");
         }

@@ -1,0 +1,168 @@
+# Builds the Windows installer of ClaudeDo, with the steps of README.md (Build).
+# The installer is kept with the run as an artifact, and published once as a
+# pre-release.
+name: Windows build
+
+on:
+  push:
+    branches: [windows-build]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  installer:
+    # Visual Studio 2022, as README.md asks for
+    runs-on: windows-2022
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      MODEL_SHA256: 1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b
+    steps:
+      - name: Keep line ends as they are in the repository
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Engine packages
+        working-directory: engine
+        run: npm ci --no-audit --no-fund
+
+      - name: Speech model from the cache
+        uses: actions/cache@v6
+        with:
+          path: src-tauri/voice/ggml-small.bin
+          key: ggml-small-${{ env.MODEL_SHA256 }}
+
+      - name: Speech model
+        run: |
+          $model = 'src-tauri/voice/ggml-small.bin'
+          if (-not (Test-Path $model)) {
+            New-Item -ItemType Directory -Force (Split-Path $model) | Out-Null
+            curl.exe --fail --location --retry 3 --output $model https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin
+            if ($LASTEXITCODE -ne 0) { throw 'The speech model could not be downloaded.' }
+          }
+          $hash = (Get-FileHash $model -Algorithm SHA256).Hash
+          if ($hash -ne $env:MODEL_SHA256) { throw "The speech model is not the expected file: $hash" }
+
+      - name: Compiler flags
+        # No folder names of the build machine in the program. And a function
+        # that only calls itself is an error: it compiles, and then crashes.
+        run: |
+          $flags = @(
+            "--remap-path-prefix=$env:USERPROFILE\.cargo=cargo"
+            "--remap-path-prefix=$env:USERPROFILE\.rustup=rustup"
+            "--remap-path-prefix=$env:GITHUB_WORKSPACE=claudedo"
+            '-Dunconditional_recursion'
+          ) -join ' '
+          "RUSTFLAGS=$flags" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Tests
+        run: |
+          cargo test --locked --manifest-path src-tauri/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node tools/md-test.mjs ui/js/markdown.js
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node tools/theme-test.mjs
+
+      - name: Tauri CLI
+        # The version src-tauri/installer was made from. 2.13 carries another
+        # installer script, which tools/nsis-template.mjs does not know.
+        run: cargo install tauri-cli --version "=2.12.2" --locked
+
+      - name: Installer script
+        run: node tools/nsis-template.mjs --check
+
+      - name: Installer
+        working-directory: src-tauri
+        run: cargo tauri build
+
+      - name: Checksum
+        working-directory: src-tauri/target/release/bundle/nsis
+        run: |
+          $setup = @(Get-ChildItem -Filter *-setup.exe)
+          if ($setup.Count -ne 1) { throw "Expected one installer, found $($setup.Count)." }
+          $hash = (Get-FileHash $setup[0] -Algorithm SHA256).Hash.ToLower()
+          "$hash  $($setup[0].Name)" | Out-File SHA256SUMS.txt -Encoding ascii
+          Get-Content SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ClaudeDo-windows-x64
+          path: |
+            src-tauri/target/release/bundle/nsis/*-setup.exe
+            src-tauri/target/release/bundle/nsis/SHA256SUMS.txt
+          if-no-files-found: error
+          compression-level: 0
+
+  # Puts the installer in a pre-release, once: a release that already has an
+  # installer is left as it is.
+  release:
+    needs: installer
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: v0.4.11-windows.2
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: ClaudeDo-windows-x64
+          path: dist
+
+      - name: Check the installer
+        working-directory: dist
+        run: tr -d '\r' < SHA256SUMS.txt | sha256sum --check --strict
+
+      - name: Pre-release
+        run: |
+          if found=$(gh release view "$TAG" --json assets --jq '[.assets[].name | select(endswith("-setup.exe"))] | length' 2>/dev/null); then
+            if [ "$found" != 0 ]; then
+              echo "$TAG already has an installer: nothing changed."
+              exit 0
+            fi
+            gh release upload "$TAG" dist/*-setup.exe dist/SHA256SUMS.txt
+            exit 0
+          fi
+          cat > notes.md <<'NOTES'
+          Test build of ClaudeDo for Windows 10 and 11 (64-bit), with what was added in the macOS version. It passed its automatic tests, and was not yet tried on a real PC when this was published.
+
+          Unofficial, and not affiliated with Anthropic. Screenshots of your screen go to Anthropic while Claude works: read the Safety section of the README first.
+
+          ## New since ClaudeDo 0.4.11
+
+          - **Any colour**: a colour wheel in the place of the six fixed colours
+          - **Dark or light**: a slider, with text that stays clear enough to read
+          - **Clear background**: a plain window, with nothing moving behind it
+          - **Pinned tasks**: start a task you give often with one click, or with `/its-name`
+          - **A bin beside every chat** in the list, which asks once before it deletes
+          - **Font**: OpenDyslexic, Inter or Segoe UI, under Settings
+          - **Hotkey recorder**: says which keys it heard, and keeps listening
+
+          ## Install
+
+          1. Install [Node.js](https://nodejs.org) 18.14 or newer, and Windows-MCP: `uv tool install windows-mcp`
+          2. Quit ClaudeDo from its tray icon, if it runs.
+          3. Download the `-setup.exe` below, check it against `SHA256SUMS.txt`, and run it. It goes over an older version; your chats, settings and vault stay.
+
+          The installer is not signed, so Windows SmartScreen may warn about it. On a managed PC, ask your IT or security team first.
+          NOTES
+          gh release create "$TAG" dist/*-setup.exe dist/SHA256SUMS.txt \
+            --target "$GITHUB_SHA" --prerelease \
+            --title "ClaudeDo 0.4.11 for Windows (test 2)" --notes-file notes.md

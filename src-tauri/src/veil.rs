@@ -25,6 +25,16 @@
 //! pictures, and where the mouse pointer is after a mouse action whose place
 //! ClaudeDo was not told (a click on a numbered element instead of on a
 //! place).
+//!
+//! On macOS a place is counted in points, not in pixels: the points of the
+//! whole desktop, from the top left corner of the main screen, as macOS
+//! itself counts them for the mouse. The page over a screen is told a place
+//! in the pixels of its own screen (`Pane::scale`). Since the places a call
+//! names may be counted in the pixels of a smaller picture of the screen,
+//! Claude's pointer does not go ahead there: it goes, once the call is back,
+//! to where macOS says the mouse pointer is (`on_this_system`). The windows
+//! over the screens float above the menu bar, the Dock and an application
+//! that fills the screen, on every Space (main.rs, `over_all`).
 
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -32,12 +42,15 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use tauri::webview::PageLoadEvent;
 use tauri::{AppHandle, Manager, Monitor, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+#[cfg(windows)]
 use windows::Win32::Foundation::POINT;
+#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
 use crate::{log, policy, Shared};
 
-/// A place on the whole desktop, counted in the pixels of the screens.
+/// A place on the whole desktop, counted in the pixels of the screens (on
+/// macOS: in points).
 type Place = (i32, i32);
 
 /// How long Claude's pointer takes over its first way, in milliseconds. The
@@ -68,6 +81,10 @@ struct Pane {
     label: String,
     /// Its page is loaded and it is on the screen.
     up: bool,
+    /// How many of its page's pixels a place on the desktop counts for: 1 on
+    /// Windows, where places are pixels already; on macOS the scale of its
+    /// screen, 2 for a Retina screen.
+    scale: f64,
 }
 
 #[derive(Default)]
@@ -202,14 +219,22 @@ fn later(app: &AppHandle, work: impl FnOnce(&AppHandle) + Send + 'static) {
 /// screen once its page is there.
 fn build(app: &AppHandle, label: &str, screen: &Monitor) -> tauri::Result<WebviewWindow> {
     let (at, size) = (*screen.position(), *screen.size());
-    // the colour of ClaudeDo's window (since 0.4.11): one of a few names, only ever small letters
+    // the colour of ClaudeDo's window (since 0.4.11): #rrggbb or one of a few names, and never anything else
     let theme = app.state::<Shared>().settings.lock().map(|settings| settings.theme.clone()).unwrap_or_default();
-    let theme = if crate::store::THEMES.contains(&theme.as_str()) { theme } else { String::new() };
+    let theme = if crate::store::is_colour(&theme) { theme } else { String::new() };
+    // On macOS the window covers the menu bar as well, and on a MacBook with
+    // a notch the camera sits in the middle of it, where the note hangs: the
+    // page is told how far down its screen the menu bar reaches, in its own
+    // pixels, so the note can hang below it.
+    #[cfg(target_os = "macos")]
+    let below = format!(" top: {},", (screen.work_area().position.y - at.y).max(0));
+    #[cfg(not(target_os = "macos"))]
+    let below = "";
     let win = WebviewWindowBuilder::new(app, label, WebviewUrl::App("veil.html".into()))
         .title("ClaudeDo")
         // where this screen begins on the desktop, so the page can turn a
         // place on the desktop into a place on itself, and the colour to draw in
-        .initialization_script(format!("window.__veil = {{ x: {}, y: {}, theme: '{theme}' }};", at.x, at.y))
+        .initialization_script(format!("window.__veil = {{ x: {}, y: {},{below} theme: '{theme}' }};", at.x, at.y))
         .on_page_load(|window, payload| {
             if matches!(payload.event(), PageLoadEvent::Finished) {
                 let label = window.label().to_string();
@@ -226,15 +251,34 @@ fn build(app: &AppHandle, label: &str, screen: &Monitor) -> tauri::Result<Webvie
         .always_on_top(true)
         .focused(false)
         .focusable(false)
-        .visible(false)
-        .build()?;
+        .visible(false);
+    #[cfg(target_os = "macos")]
+    let win = win.visible_on_all_workspaces(true);
+    let win = win.build()?;
     // Over its screen, from edge to edge. The place goes first: a window that
     // arrives on a screen with another scale is given another size there.
+    #[cfg(not(target_os = "macos"))]
     let fits = (0..2).any(|_| {
         let _ = win.set_position(at);
         let _ = win.set_size(size);
         win.outer_position().ok() == Some(at) && win.outer_size().ok() == Some(size)
     });
+    // macOS places windows in points: the pixels of a screen are turned into
+    // points by that screen's own scale, not by the one the window has before
+    // it gets there.
+    #[cfg(target_os = "macos")]
+    let fits = {
+        let scale = screen.scale_factor();
+        let near = |a: i64, b: i64| (a - b).abs() <= scale.ceil() as i64;
+        (0..2).any(|_| {
+            let _ = win.set_position(at.to_logical::<f64>(scale));
+            let _ = win.set_size(size.to_logical::<f64>(scale));
+            let (Ok(now), Ok(big)) = (win.outer_position(), win.outer_size()) else { return false };
+            near(now.x.into(), at.x.into()) && near(now.y.into(), at.y.into()) && near(big.width.into(), size.width.into()) && near(big.height.into(), size.height.into())
+        })
+    };
+    #[cfg(target_os = "macos")]
+    crate::over_all(&win);
     if !fits {
         log::line(&format!("veil: the window for the screen at {}, {} did not take the size of its screen", at.x, at.y));
     }
@@ -254,7 +298,7 @@ fn build(app: &AppHandle, label: &str, screen: &Monitor) -> tauri::Result<Webvie
 /// things stand. Runs on the main thread.
 fn unveil(app: &AppHandle, label: &str) {
     let shared = app.state::<Shared>();
-    let (at, typing, step) = {
+    let (at, typing, step, scale) = {
         let mut state = shared.veil.state();
         let now = (state.at, state.typing, state.step.clone());
         // the page of a task that is over finds no window of its own
@@ -264,7 +308,7 @@ fn unveil(app: &AppHandle, label: &str) {
         }
         // from here on, what Claude's pointer does is sent to this page as well
         pane.up = true;
-        now
+        (now.0, now.1, now.2, pane.scale)
     };
     let Some(win) = app.get_webview_window(label) else { return };
     if !crate::out_of_pictures(&win) {
@@ -272,7 +316,7 @@ fn unveil(app: &AppHandle, label: &str) {
         if let Some(pane) = shared.veil.state().panes.iter_mut().find(|pane| pane.label == label) {
             pane.up = false;
         }
-        log::line("veil: Windows does not keep it out of pictures of the screen, so it stays away");
+        log::line("veil: the system does not keep it out of pictures of the screen, so it stays away");
         return;
     }
     crate::glass(&win, true);
@@ -281,8 +325,8 @@ fn unveil(app: &AppHandle, label: &str) {
     if let Some(step) = &step {
         js.push_str(&step_js(step));
     }
-    if let Some((x, y)) = at {
-        js.push_str(&format!("window.veil&&window.veil.point({x},{y},0);"));
+    if let Some(at) = at {
+        js.push_str(&point_js(at, scale, 0));
     }
     if typing {
         js.push_str("window.veil&&window.veil.typing(true);");
@@ -321,7 +365,7 @@ pub fn raise(app: &AppHandle) {
     let screens = match app.available_monitors() {
         Ok(screens) => screens,
         Err(e) => {
-            log::line(&format!("veil: Windows did not say which screens there are: {e}"));
+            log::line(&format!("veil: the system did not say which screens there are: {e}"));
             return;
         }
     };
@@ -335,7 +379,7 @@ pub fn raise(app: &AppHandle) {
             if state.turn != turn {
                 return;
             }
-            state.panes.push(Pane { label: label.clone(), up: false });
+            state.panes.push(Pane { label: label.clone(), up: false, scale: scale_of(screen) });
         }
         match build(app, &label, screen) {
             Ok(win) => {
@@ -376,11 +420,44 @@ pub fn lower(app: &AppHandle) {
     }
 }
 
+/// How many of a page's pixels a place on the desktop counts for (`Pane::scale`).
+fn scale_of(screen: &Monitor) -> f64 {
+    #[cfg(target_os = "macos")]
+    {
+        let scale = screen.scale_factor();
+        if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = screen;
+        1.0
+    }
+}
+
 // ---------------------------------------------------------------- Claude's pointer
 
 /// The windows that are on the screen.
 fn up(state: &State) -> Vec<String> {
     state.panes.iter().filter(|pane| pane.up).map(|pane| pane.label.clone()).collect()
+}
+
+/// The windows that are on the screen, each with its scale.
+fn up_scaled(state: &State) -> Vec<(String, f64)> {
+    state.panes.iter().filter(|pane| pane.up).map(|pane| (pane.label.clone(), pane.scale)).collect()
+}
+
+/// What a page is told to send Claude's pointer to a place, in its own pixels.
+fn point_js(to: Place, scale: f64, ms: u64) -> String {
+    if scale == 1.0 {
+        format!("window.veil&&window.veil.point({},{},{ms});", to.0, to.1)
+    } else {
+        let at = |v: i32| (f64::from(v) * scale).round() as i64;
+        format!("window.veil&&window.veil.point({},{},{ms});", at(to.0), at(to.1))
+    }
 }
 
 /// Tell the pages in these windows what to draw. Their windows are laid over
@@ -399,16 +476,18 @@ fn tell(app: &AppHandle, labels: &[String], js: &str) {
 /// there: no time at all when no screen shows it.
 fn go(app: &AppHandle, to: Place) -> Duration {
     let shared = app.state::<Shared>();
-    let (labels, from) = {
+    let (panes, from) = {
         let mut state = shared.veil.state();
         let from = state.at.replace(to);
-        (up(&state), from)
+        (up_scaled(&state), from)
     };
-    if labels.is_empty() {
+    if panes.is_empty() {
         return Duration::ZERO;
     }
     let ms = from.map_or(FIRST, |from| glide(from, to));
-    tell(app, &labels, &format!("window.veil&&window.veil.point({},{},{ms});", to.0, to.1));
+    for (label, scale) in panes {
+        tell(app, &[label], &point_js(to, scale, ms));
+    }
     Duration::from_millis(ms)
 }
 
@@ -480,16 +559,44 @@ pub fn progress(app: &AppHandle, n: u32, name: &str, detail: &str, ran: Duration
 }
 
 /// Where the mouse pointer is on the desktop. Only its place is asked for.
+#[cfg(windows)]
 fn pointer() -> Option<Place> {
     let mut at = POINT::default();
     unsafe { GetCursorPos(&mut at) }.ok()?;
     Some((at.x, at.y))
 }
 
+/// Where the mouse pointer is on the desktop, in points from the top left
+/// corner of the main screen. Only its place is asked for: an event that is
+/// made and never sent says where the pointer is now.
+#[cfg(target_os = "macos")]
+fn pointer() -> Option<Place> {
+    use core_graphics::event::CGEvent;
+    use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
+    let source = CGEventSource::new(CGEventSourceStateID::CombinedSessionState).ok()?;
+    let at = CGEvent::new(source).ok()?.location();
+    (at.x.is_finite() && at.y.is_finite()).then(|| (at.x.round() as i32, at.y.round() as i32))
+}
+
+/// What the pointer does on this system. On Windows a place a call names is
+/// a place on the desktop. On macOS it may be counted in the pixels of a
+/// smaller picture of the screen: Claude's pointer then does not go ahead to
+/// it, and once the call is back it goes to where macOS says the mouse is.
+fn on_this_system(lead: Lead, trail: Trail) -> (Lead, Trail) {
+    if cfg!(target_os = "macos") {
+        let went = matches!(lead, Lead::Go(_)) || trail.to.is_some();
+        let lead = if matches!(lead, Lead::Go(_)) { Lead::Nothing } else { lead };
+        (lead, Trail { to: None, find: trail.find || went, ..trail })
+    } else {
+        (lead, trail)
+    }
+}
+
 /// A call was let through and is about to run. Claude's pointer goes ahead of
 /// the mouse; what comes back is how long the call waits for it.
 pub fn lead(app: &AppHandle, tool: &str, input: &Value) -> Duration {
-    match lead_for(tool, input) {
+    let (lead, _) = on_this_system(lead_for(tool, input), Trail::default());
+    match lead {
         Lead::Nothing => Duration::ZERO,
         Lead::Go(to) => go(app, to),
         Lead::Typing => {
@@ -501,7 +608,7 @@ pub fn lead(app: &AppHandle, tool: &str, input: &Value) -> Duration {
 
 /// The call is back: the pointer shows what happened.
 pub fn trail(app: &AppHandle, tool: &str, input: &Value, ok: bool) {
-    let trail = trail_for(tool, input, ok);
+    let (_, trail) = on_this_system(lead_for(tool, input), trail_for(tool, input, ok));
     if trail.typed {
         typing(app, false);
     }
@@ -618,13 +725,46 @@ mod tests {
 
     #[test]
     fn the_first_call_waits_for_every_screen_and_for_none_when_there_is_none() {
-        let pane = |up: bool| Pane { label: "veil-0-0".into(), up };
+        let pane = |up: bool| Pane { label: "veil-0-0".into(), up, scale: 1.0 };
         assert!(all_up(&[]));
         assert!(all_up(&[pane(true), pane(true)]));
         assert!(!all_up(&[pane(true), pane(false)]));
         assert!(!all_up(&[pane(false)]));
         // never long: the call runs without the line when a screen does not show it
         assert!(SHORTEST < LONGEST && LONGEST <= Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_page_is_told_a_place_in_its_own_pixels() {
+        assert_eq!(point_js((57, -75), 1.0, 300), "window.veil&&window.veil.point(57,-75,300);");
+        assert_eq!(point_js((57, -75), 2.0, 0), "window.veil&&window.veil.point(114,-150,0);");
+        assert_eq!(point_js((101, 10), 1.5, 0), "window.veil&&window.veil.point(152,15,0);");
+    }
+
+    #[test]
+    fn on_a_mac_the_pointer_follows_the_mouse_afterwards() {
+        let click = json!({ "loc": [57, 75] });
+        let drag = json!({ "loc": [400, 300], "drag": true, "from_loc": [100, 100] });
+        let (lead, trail) = on_this_system(lead_for(CLICK, &click), trail_for(CLICK, &click, true));
+        let (drag_lead, drag_trail) = on_this_system(lead_for(MOVE, &drag), trail_for(MOVE, &drag, true));
+        let scroll = json!({ "direction": "down" });
+        let (_, still) = on_this_system(lead_for(SCROLL, &scroll), trail_for(SCROLL, &scroll, true));
+        if cfg!(target_os = "macos") {
+            assert_eq!(lead, Lead::Nothing);
+            assert_eq!(trail, Trail { find: true, presses: 1, ..Trail::default() });
+            assert_eq!(drag_lead, Lead::Nothing);
+            assert_eq!(drag_trail, Trail { find: true, ..Trail::default() });
+        } else {
+            assert_eq!(lead, Lead::Go((57, 75)));
+            assert_eq!(trail, Trail { presses: 1, ..Trail::default() });
+            assert_eq!(drag_lead, Lead::Go((100, 100)));
+            assert_eq!(drag_trail, Trail { to: Some((400, 300)), ..Trail::default() });
+        }
+        // scrolling where the mouse already is moves nothing, on either system
+        assert_eq!(still, Trail::default());
+        // typing stays typing
+        let typed = on_this_system(Lead::Typing, Trail { typed: true, ..Trail::default() });
+        assert_eq!(typed, (Lead::Typing, Trail { typed: true, ..Trail::default() }));
     }
 
     #[test]

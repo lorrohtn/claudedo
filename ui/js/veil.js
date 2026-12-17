@@ -31,6 +31,8 @@ function ran() {
 // screens themselves, and the colour of ClaudeDo's window (since 0.4.11). The
 // program fills this in before the page loads.
 const origin = window.__veil ?? { x: 0, y: 0 };
+// on macOS: the note hangs below the menu bar (and a MacBook's camera notch)
+if (origin.top) note.style.top = `${origin.top / devicePixelRatio}px`;
 
 // The line, the note and the pointer in the accent of the chosen theme.
 const tint = theme(origin.theme);

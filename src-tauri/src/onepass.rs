@@ -28,6 +28,10 @@
 //!     Esc key ends it with everything else
 //!   - with a time limit, and a second apart at the least
 //!
+//! On macOS the tool is `op`, from Homebrew's folders or the path, and
+//! 1Password asks the user with Touch ID (or the Mac's password) instead of
+//! Windows Hello. Everything else here is the same.
+//!
 //! Nothing of what op.exe prints is written to the log or kept on disk, and
 //! no field of a login reaches the window or Claude: a field is read into
 //! memory that is wiped after use, a list of logins is cut down right away
@@ -39,6 +43,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::io::Read;
+#[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -56,9 +61,17 @@ use crate::vault::{self, Opened, Typable};
 /// The word the log names 1Password by.
 pub const KEEPER: &str = "1password";
 
+/// How 1Password asks the user to approve, as the user knows it.
+#[cfg(windows)]
+pub(crate) const HELLO: &str = "Windows Hello";
+#[cfg(target_os = "macos")]
+pub(crate) const HELLO: &str = "Touch ID";
+
 /// Start a console program without a console window.
+#[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// Start a console program in a console window of its own, for the user to watch.
+#[cfg(windows)]
 const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
 
 /// How long op.exe may take for one field or one list. The user may have to
@@ -78,6 +91,7 @@ const MOST_COMPLAINT: usize = 16 * 1024;
 /// The page of 1Password's settings with the switch for the link.
 const DEVELOPER_SETTINGS: &str = "onepassword://settings/developers";
 /// The CLI in winget's list of programs.
+#[cfg(windows)]
 const PACKAGE: &str = "AgileBits.1Password.CLI";
 
 // ---------------------------------------------------------------- the link, as the vault keeps it
@@ -152,6 +166,7 @@ pub fn is_id(text: &str) -> bool {
 /// Where 1Password's installers put op.exe, under these two folders: the
 /// user's own programs (winget's folder in %LOCALAPPDATA%) and the PC's
 /// (%ProgramFiles%). Never the path.
+#[cfg(windows)]
 fn find_in(local: Option<&Path>, programs: Option<&Path>) -> Option<PathBuf> {
     let mut places = Vec::new();
     if let Some(local) = local {
@@ -181,10 +196,27 @@ fn find_in(local: Option<&Path>, programs: Option<&Path>) -> Option<PathBuf> {
 }
 
 /// op.exe on this PC, when it is there.
+#[cfg(windows)]
 pub fn cli() -> Option<PathBuf> {
     let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
     let programs = std::env::var_os("ProgramFiles").map(PathBuf::from);
     find_in(local.as_deref(), programs.as_deref())
+}
+
+/// Where `op` is looked for on macOS: Homebrew's folder on Apple silicon,
+/// then on Intel Macs (where 1Password's own installer also puts it), then
+/// the folders of the path. The first that is a file wins.
+#[cfg(target_os = "macos")]
+fn find_on_mac(places: &[PathBuf], path: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    let on_path = path.map(|path| std::env::split_paths(path).filter(|folder| folder.is_absolute()).collect::<Vec<_>>()).unwrap_or_default();
+    places.iter().chain(on_path.iter()).map(|folder| folder.join("op")).find(|op| op.is_file())
+}
+
+/// `op` on this Mac, when it is there.
+#[cfg(target_os = "macos")]
+pub fn cli() -> Option<PathBuf> {
+    let places = [PathBuf::from("/opt/homebrew/bin"), PathBuf::from("/usr/local/bin")];
+    find_on_mac(&places, std::env::var_os("PATH").as_deref())
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -256,7 +288,7 @@ impl Trouble {
             Trouble::Odd => "1Password gave an answer ClaudeDo cannot use.",
             Trouble::Other => "1Password said no. Try again with 1Password open and unlocked.",
         }
-        .to_string()
+        .replace("Windows Hello", HELLO)
     }
 
     /// For Claude, when a login was to be typed. Nothing was typed.
@@ -270,7 +302,7 @@ impl Trouble {
             Trouble::NoCli | Trouble::NoStart | Trouble::NotLinked => "Nothing was typed: ClaudeDo cannot reach the user's 1Password now. 1Password may be closed, or its link with ClaudeDo is off. Do not try to open 1Password yourself: say in your report that the user has to open it or connect it again in ClaudeDo's vault.",
             Trouble::Odd | Trouble::Other => "Nothing was typed: 1Password did not give ClaudeDo this login. Do not look for another way: say so in your report.",
         }
-        .to_string()
+        .replace("Windows Hello", HELLO)
     }
 
     /// For Claude, about the logins of 1Password that are not in a list.
@@ -384,7 +416,9 @@ fn run(args: &[&str], hands: Option<&keys::Hands>, limit: Duration, most: usize)
 
 fn start(op: &Path, args: &[&str], hands: Option<&keys::Hands>, alive: &dyn Fn() -> bool, limit: Duration, most: usize) -> Result<Said, Trouble> {
     let mut command = Command::new(op);
-    command.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).creation_flags(CREATE_NO_WINDOW);
+    command.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NO_WINDOW);
     scrub(&mut command, std::env::vars_os().map(|(name, _)| name));
     let mut child = command.spawn().map_err(|_| Trouble::NoStart)?;
     if let Some(hands) = hands {
@@ -768,6 +802,7 @@ pub fn type_login(account: &str, named: &Named, field_name: &str, enter: bool, h
 
 /// Open 1Password at the page of its settings with the switch for the link.
 /// The user turns it on: ClaudeDo does not touch 1Password's settings.
+#[cfg(windows)]
 pub fn open_settings() -> Result<(), String> {
     use windows::core::{w, HSTRING, PCWSTR};
     use windows::Win32::UI::Shell::ShellExecuteW;
@@ -784,6 +819,7 @@ pub fn open_settings() -> Result<(), String> {
 }
 
 /// winget, where Windows keeps it for the user. Not looked up by name.
+#[cfg(windows)]
 fn winget() -> Option<PathBuf> {
     let path = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Microsoft").join("WindowsApps").join("winget.exe");
     // it is a link Windows makes for an app: the link itself is what is there
@@ -792,6 +828,7 @@ fn winget() -> Option<PathBuf> {
 
 /// Have winget install the 1Password CLI, in a window of its own that the
 /// user sees. Waits until winget is done. True: op.exe is there now.
+#[cfg(windows)]
 pub fn install() -> Result<bool, String> {
     if cli().is_some() {
         return Ok(true);
@@ -820,6 +857,86 @@ pub fn install() -> Result<bool, String> {
     };
     let there = cli().is_some();
     log::line(&format!("{KEEPER}: winget ended with {code:?}, the cli is {}", if there { "there" } else { "not there" }));
+    Ok(there)
+}
+
+/// Open 1Password at the page of its settings with the switch for the link,
+/// or at least open 1Password. The user turns it on: ClaudeDo does not touch
+/// 1Password's settings.
+#[cfg(target_os = "macos")]
+pub fn open_settings() -> Result<(), String> {
+    let opened = |args: &[&str]| Command::new("/usr/bin/open").args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|status| status.success());
+    if opened(&[DEVELOPER_SETTINGS]) || opened(&["-a", "1Password"]) {
+        log::line(&format!("{KEEPER}: its settings were opened for the user"));
+        Ok(())
+    } else {
+        Err("macOS could not open 1Password. Open it yourself and go to Settings > Developer.".into())
+    }
+}
+
+/// Homebrew, where its installers put it. Not looked up by name.
+#[cfg(target_os = "macos")]
+fn brew() -> Option<PathBuf> {
+    ["/opt/homebrew/bin/brew", "/usr/local/bin/brew"].into_iter().map(PathBuf::from).find(|brew| brew.is_file())
+}
+
+/// A text in single quotes for the shell: nothing in it is read by the shell.
+#[cfg(any(target_os = "macos", test))]
+fn shell_quoted(text: &str) -> String {
+    format!("'{}'", text.replace('\'', r"'\''"))
+}
+
+/// A text in double quotes for AppleScript.
+#[cfg(any(target_os = "macos", test))]
+fn applescript_quoted(text: &str) -> String {
+    format!("\"{}\"", text.replace('\\', r"\\").replace('"', "\\\""))
+}
+
+/// Have Homebrew install the 1Password CLI, in a Terminal window that the
+/// user sees, as winget does on Windows in a window of its own. Waits until
+/// Homebrew is done. True: `op` is there now.
+#[cfg(target_os = "macos")]
+pub fn install() -> Result<bool, String> {
+    if cli().is_some() {
+        return Ok(true);
+    }
+    let Some(brew) = brew() else {
+        return Err("Homebrew is not on this Mac, so ClaudeDo cannot install the 1Password CLI. Get it from 1Password's website (1password.com/downloads/command-line) and press Check again.".into());
+    };
+    // Terminal runs the command; a note next to this program says when it is over
+    let done = std::env::temp_dir().join(format!("claudedo-1password-cli-{}.done", std::process::id()));
+    let _ = std::fs::remove_file(&done);
+    // through sh: the user's own shell in Terminal may not know $? (fish)
+    let command = format!("{} install --cask 1password-cli; echo $? > {}", shell_quoted(&brew.display().to_string()), shell_quoted(&done.display().to_string()));
+    let script = format!("/bin/sh -c {}", shell_quoted(&command));
+    let tell = format!("tell application \"Terminal\"\nactivate\ndo script {}\nend tell", applescript_quoted(&script));
+    let started = Command::new("/usr/bin/osascript")
+        .args(["-e", &tell])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|e| format!("Terminal could not be started: {e}"))?;
+    if !started.success() {
+        return Err("Terminal could not be asked to install the 1Password CLI. Allow ClaudeDo to control Terminal (System Settings > Privacy & Security > Automation), or run: brew install --cask 1password-cli".into());
+    }
+    log::line(&format!("{KEEPER}: homebrew was started to install the 1password cli, in a terminal window"));
+    let since = Instant::now();
+    let code = loop {
+        if let Ok(said) = std::fs::read_to_string(&done) {
+            if said.ends_with('\n') {
+                break said.trim().parse::<i32>().ok();
+            }
+        }
+        if since.elapsed() >= INSTALL_LIMIT {
+            log::line(&format!("{KEEPER}: homebrew took too long"));
+            return Err("Installing took too long. When Homebrew is done in Terminal, press Check again.".into());
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    };
+    let _ = std::fs::remove_file(&done);
+    let there = cli().is_some();
+    log::line(&format!("{KEEPER}: homebrew ended with {code:?}, the cli is {}", if there { "there" } else { "not there" }));
     Ok(there)
 }
 
@@ -911,6 +1028,34 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
+    fn op_is_found_in_homebrews_folders_first_then_on_the_path() {
+        let brew = scratch("brew");
+        let elsewhere = scratch("elsewhere");
+        let path = std::env::join_paths([elsewhere.clone()]).unwrap();
+        assert_eq!(find_on_mac(&[brew.clone()], Some(&path)), None);
+        std::fs::write(elsewhere.join("op"), b"").unwrap();
+        assert_eq!(find_on_mac(&[brew.clone()], Some(&path)), Some(elsewhere.join("op")));
+        // a folder called op is not the program
+        std::fs::create_dir_all(brew.join("op")).unwrap();
+        assert_eq!(find_on_mac(&[brew.clone()], Some(&path)), Some(elsewhere.join("op")));
+        std::fs::remove_dir_all(brew.join("op")).unwrap();
+        std::fs::write(brew.join("op"), b"").unwrap();
+        assert_eq!(find_on_mac(&[brew.clone()], Some(&path)), Some(brew.join("op")));
+        // a folder of the path that is not a whole path does not count
+        assert_eq!(find_on_mac(&[], Some(std::ffi::OsStr::new("relative/bin"))), None);
+        let _ = std::fs::remove_dir_all(&brew);
+        let _ = std::fs::remove_dir_all(&elsewhere);
+    }
+
+    #[test]
+    fn quotes_keep_a_text_whole_for_the_shell_and_applescript() {
+        assert_eq!(shell_quoted("/tmp/it's here"), r"'/tmp/it'\''s here'");
+        assert_eq!(applescript_quoted(r#"say "hi" \ there"#), r#""say \"hi\" \\ there""#);
+    }
+
+    #[test]
+    #[cfg(windows)]
     fn op_is_found_where_its_installers_put_it_and_nowhere_else() {
         let local = scratch("local");
         let programs = scratch("programs");

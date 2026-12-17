@@ -1,4 +1,4 @@
-import { theme, FIRST } from './themes.js';
+import { theme, isLight, FIRST } from './themes.js';
 
 // The moving ASCII field behind the window. One canvas, a grid of monospace
 // cells, redrawn about twenty times a second. It doubles as the status light:
@@ -8,6 +8,7 @@ import { theme, FIRST } from './themes.js';
 // Every scene is drawn in the colour of the theme (themes.js, since 0.4.11):
 // it picks five of the theme's ten tones as its own small gradient, and each
 // character takes a tone along it:
+//   clear   nothing at all: the plain window, standing still
 //   sky     stars in the accent, near white and pale with a faint milky
 //           way, and now and then a slow shooting star
 //   aurora  curtains of northern light across the middle, palest at the hem
@@ -208,6 +209,11 @@ function spark(s, cols, rows, anywhere) {
 // put(x, y, glyph, light, tone); its palette runs from tone 0 to tone 1, and
 // names the tones of the theme (0 darkest, 5 the accent, 9 near white) it is made of.
 const SCENES = {
+  // no field: nothing moves behind the window
+  clear() {
+    return { palette: [5, 5, 5, 5, 5], resize() {}, step() {}, draw() {} };
+  },
+
   // stars of different depths drifting left, the near ones faster and brighter
   sky() {
     let stars = [];
@@ -682,6 +688,8 @@ export function createField(canvas) {
   let last = 0;
   let frame = 0;
   let stopInk = '#ff3d5a';
+  // in a light window a glow would only be a smudge around a dark character
+  let glows = true;
 
   function put(x, y, glyph, light, tone = 0.5) {
     // written this way round, a light that is not a number is turned away too
@@ -706,7 +714,7 @@ export function createField(canvas) {
     // after the stop it is all the stop colour, dimmed, without glow
     if (locked) ctx.fillStyle = stopInk;
     for (let level = 0; level < LEVELS; level++) {
-      const glow = !locked && level >= GLOW_FROM;
+      const glow = glows && !locked && level >= GLOW_FROM;
       ctx.globalAlpha = locked ? ALPHA[level] * LOCK_DIM : ALPHA[level];
       ctx.shadowBlur = glow ? GLOW * ratio : 0;
       for (let step = 0; step < TONES; step++) {
@@ -760,7 +768,7 @@ export function createField(canvas) {
   function sync() {
     cancelAnimationFrame(frame);
     frame = 0;
-    if (awake && mode !== 'locked' && !document.hidden && !calm.matches) {
+    if (awake && name !== 'clear' && mode !== 'locked' && !document.hidden && !calm.matches) {
       last = performance.now();
       frame = requestAnimationFrame(tick);
     } else {
@@ -782,13 +790,16 @@ export function createField(canvas) {
       scene = SCENES[next]();
       tones = shade(scene.palette, ramp);
       scene.resize(cols, rows);
+      sync();
       paint();
     },
-    /** The colour of the theme: the same scene, in the tones of another colour. */
-    setTheme(next) {
-      const colours = theme(next).tones;
-      if (colours === ramp) return;
-      ramp = colours;
+    /** The colour of the window and how light it is: the same scene, in other tones. */
+    setTheme(colour, light) {
+      const look = theme(colour, light);
+      if (look.tones === ramp) return;
+      ramp = look.tones;
+      stopInk = look.stop;
+      glows = !isLight(light);
       tones = shade(scene.palette, ramp);
       paint();
     },

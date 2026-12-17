@@ -6,23 +6,29 @@
 // accounts, the names and vaults of logins, and rules. A login itself stays
 // in 1Password until ClaudeDo types it.
 
-import { h } from '../dom.js';
+import { h, MAC } from '../dom.js';
 import { icon } from '../icons.js';
 import { askTwice } from '../confirm.js';
 
 const ABOUT = 'Connect your 1Password account and Claude can use its logins by their names, like the logins in this vault. '
   + 'ClaudeDo asks 1Password for a user name or a password only at the moment it types it, and keeps neither.';
 const ABOUT_CLI = "ClaudeDo talks to 1Password through 1Password's own command line tool, the 1Password CLI. "
-  + 'winget installs it for you, in a window of its own. If it asks you something there, answer it there.';
+  + (MAC ? 'Homebrew installs it for you, in Terminal. If it asks you something there, answer it there.' : 'winget installs it for you, in a window of its own. If it asks you something there, answer it there.');
 const ABOUT_SWITCH = 'In 1Password, open Settings > Developer and turn on "Integrate with 1Password CLI". '
   + "ClaudeDo does not change 1Password's settings itself. Keep 1Password open and unlocked.";
-const ABOUT_HELLO = '1Password now asks you to approve ClaudeDo with Windows Hello. That lasts until ClaudeDo has not asked for 10 minutes, '
-  + '12 hours at most, or until you lock 1Password. Only approve ClaudeDo: when 1Password asks for another program, such as PowerShell or a terminal, say no.';
+const HELLO = MAC ? 'Touch ID' : 'Windows Hello';
+const ABOUT_HELLO = `1Password now asks you to approve ClaudeDo with ${HELLO}. That lasts until ClaudeDo has not asked for 10 minutes, `
+  + `12 hours at most, or until you lock 1Password. Only approve ClaudeDo: when 1Password asks for another program, such as ${MAC ? 'Terminal' : 'PowerShell or a terminal'}, say no.`;
 const ABOUT_RULES = 'This counts for every login of the account. After connecting you can give one login rules of its own, or keep it from Claude.';
-const ABOUT_LINKED = 'Claude gets the names of these logins, never what is in them. 1Password may ask you to approve ClaudeDo again with Windows Hello while Claude works. '
+const ABOUT_LINKED = `Claude gets the names of these logins, never what is in them. 1Password may ask you to approve ClaudeDo again with ${HELLO} while Claude works. `
   + 'In 1Password\'s own reports the 1Password CLI is the program that used a login.';
 const LOCKED_LINK = '1Password is connected. Unlock the vault to use it or change it.';
-const BROKEN_LINK = 'The link with 1Password does not open. It was made under another Windows account, on another PC or under another vault password, or it was changed outside ClaudeDo. Disconnect 1Password and connect it again.';
+const BROKEN_LINK = MAC
+  ? 'The link with 1Password does not open. It was made under another Mac user account, on another Mac or under another vault password, ClaudeDo\'s key in the login Keychain is gone, or it was changed outside ClaudeDo. Disconnect 1Password and connect it again.'
+  : 'The link with 1Password does not open. It was made under another Windows account, on another PC or under another vault password, or it was changed outside ClaudeDo. Disconnect 1Password and connect it again.';
+// what the computer is called, and what installs the 1Password CLI on it
+const THIS = MAC ? 'this Mac' : 'this PC';
+const INSTALLER = MAC ? 'Homebrew' : 'winget';
 
 /** Where a login of 1Password may be typed, in a few words. */
 function place(row) {
@@ -98,7 +104,7 @@ export function onePasswordGroup({ ctx, send, entry, toggle, isOn, heading }) {
     const there = await ask('onepass_install', {}, 'installing');
     if (wizard && there !== undefined) {
       wizard.cli = there;
-      if (!there) said.textContent = 'The 1Password CLI is not there yet. When winget is done, press Check again.';
+      if (!there) said.textContent = `The 1Password CLI is not there yet. When ${INSTALLER} is done, press Check again.`;
     }
     paint();
   }
@@ -118,7 +124,7 @@ export function onePasswordGroup({ ctx, send, entry, toggle, isOn, heading }) {
     if (!wizard || !accounts) return paint();
     wizard.accounts = accounts;
     if (accounts.length === 1) wizard.account = accounts[0].id;
-    if (!accounts.length) said.textContent = '1Password has no account on this PC that the CLI can use. Sign in to your account in 1Password first.';
+    if (!accounts.length) said.textContent = `1Password has no account on ${THIS} that the CLI can use. Sign in to your account in 1Password first.`;
     paint();
   }
 
@@ -148,11 +154,11 @@ export function onePasswordGroup({ ctx, send, entry, toggle, isOn, heading }) {
 
     const cli = stepOf(1, 'The 1Password CLI', cliDone ? 'done' : 'now',
       wizard.cli === null
-        ? h('p.hint', null, asking === 'looking' ? 'Looking whether it is on this PC...' : '')
+        ? h('p.hint', null, asking === 'looking' ? `Looking whether it is on ${THIS}...` : '')
         : [
           h('p.hint', null, ABOUT_CLI),
           h('div.actions', null, button('Install the 1Password CLI', install, true), button('Check again', checkAgain)),
-          asking === 'installing' ? h('p.hint', null, 'winget is installing it, in a window of its own. ClaudeDo waits until it is done.') : null,
+          asking === 'installing' ? h('p.hint', null, (MAC ? 'Homebrew is installing it, in Terminal. ClaudeDo waits until it is done.' : 'winget is installing it, in a window of its own. ClaudeDo waits until it is done.')) : null,
         ]);
 
     const toggleSwitched = () => { wizard.switched = true; paint(); };
@@ -169,7 +175,7 @@ export function onePasswordGroup({ ctx, send, entry, toggle, isOn, heading }) {
       h('p.hint', null, ABOUT_HELLO),
       choices.length ? h('div.choices', null, choices) : null,
       h('div.actions', null, button(wizard.accounts ? 'Look again' : 'Find my accounts', findAccounts, !wizard.accounts)),
-      asking === 'accounts' ? h('p.hint', null, 'Waiting for 1Password. Approve ClaudeDo with Windows Hello if it asks.') : null);
+      asking === 'accounts' ? h('p.hint', null, `Waiting for 1Password. Approve ClaudeDo with ${HELLO} if it asks.`) : null);
     // a chosen account stays open to change while the last step is shown
     if (accountDone) account.append(h('div.connect__body', null, h('div.choices', null, choices)));
 
@@ -274,7 +280,7 @@ export function onePasswordGroup({ ctx, send, entry, toggle, isOn, heading }) {
       rows
         ? [search.el, h('ul.logins.onepass-logins'), h('p.hint.onepass-more')]
         : h('div.actions', null, h('button.btn', { type: 'button', disabled: still, onclick: showLogins }, 'Show my 1Password logins')),
-      asking === 'logins' ? h('p.hint', null, 'Asking 1Password for the logins. Approve ClaudeDo with Windows Hello if it asks.') : null,
+      asking === 'logins' ? h('p.hint', null, `Asking 1Password for the logins. Approve ClaudeDo with ${HELLO} if it asks.`) : null,
       said,
       h('div.actions', null, disconnect));
     search.input.disabled = busy;

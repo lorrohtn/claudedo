@@ -9,7 +9,7 @@ Press <kbd>Esc</kbd> at any moment and every key is yours again.
 
 <br>
 
-![Platform](https://img.shields.io/badge/platform-Windows%2010%20%C2%B7%2011-9146ff?style=for-the-badge&labelColor=0c0914)
+![Platform](https://img.shields.io/badge/platform-Windows%2010%20%C2%B7%2011%20%C2%B7%20macOS-9146ff?style=for-the-badge&labelColor=0c0914)
 ![Tauri](https://img.shields.io/badge/built%20with-Tauri%202-9146ff?style=for-the-badge&labelColor=0c0914)
 ![Rust](https://img.shields.io/badge/core-Rust-9146ff?style=for-the-badge&labelColor=0c0914)
 [![License](https://img.shields.io/badge/license-MIT-9146ff?style=for-the-badge&labelColor=0c0914)](LICENSE)
@@ -53,7 +53,7 @@ ClaudeDo is a small window for Windows that waits on top, out of the taskbar, un
 | **A&nbsp;vault&nbsp;for&nbsp;logins** | Logins are sealed with Windows DPAPI and, if you set one, a vault password. Claude only ever gets their names. When Claude needs one, ClaudeDo types it itself: the user name and password never reach Claude, Anthropic, a chat or the log. |
 | **1Password** | Linked once, ClaudeDo asks the 1Password CLI for one field at the moment it types it, and keeps nothing. |
 | **Rules&nbsp;of&nbsp;your&nbsp;own** | Standing instructions for Claude, a choice of model and effort, and switches for PowerShell, files, system tools and web search. |
-| **Made&nbsp;to&nbsp;be&nbsp;looked&nbsp;at** | Six colour themes and seven moving ASCII backgrounds, under a title set in a TheDraw font from the DOS art scene. |
+| **Made&nbsp;to&nbsp;be&nbsp;looked&nbsp;at** | Any colour from a colour wheel, dark or light, and seven moving ASCII backgrounds or none, under a title set in a TheDraw font from the DOS art scene. |
 
 <br>
 
@@ -208,6 +208,39 @@ node tools\serve.mjs
 ```
 
 The last one serves the window with made-up data at `http://localhost:4320`, so the design can be looked at in a browser. Add `?vault=open`, `?onepassword=ready`, `?theme=gold` and the like to the address; `ui\js\preview.js` lists them all.
+
+<br>
+
+### macOS
+
+ClaudeDo also runs on a Mac with Apple Silicon (M1 or newer), macOS 13.5 or newer. The parts that are Windows' own have a Mac counterpart:
+
+| On Windows | On a Mac |
+|:--|:--|
+| Windows-MCP | `engine/mac-mcp.mjs` with `engine/mac-helper.swift`: the same tool names, so the same rules apply |
+| `keys.ps1` | key presses through macOS itself (CGEvent), in the program |
+| DPAPI | a key in the login Keychain |
+| Windows Hello | Touch ID |
+| a job object | a process group, ended as a whole by <kbd>Esc</kbd> |
+| the Run key | a LaunchAgent, "Open at login" |
+
+**Install the download.** Open `ClaudeDo_<version>_aarch64.dmg` and drag ClaudeDo to Applications. The app is not signed with an Apple Developer ID, so macOS refuses it the first time: open System Settings, Privacy & Security, scroll down to "ClaudeDo was blocked" and click **Open Anyway**. Or run once in Terminal:
+
+```bash
+xattr -dr com.apple.quarantine /Applications/ClaudeDo.app
+```
+
+Then allow ClaudeDo under **Accessibility** and **Screen & System Audio Recording** in Privacy & Security, when it asks, and sign in under Settings, Sign in. Node.js comes inside the app. <kbd>Home</kbd> and <kbd>End</kbd> are <kbd>fn</kbd>+<kbd>←</kbd> and <kbd>fn</kbd>+<kbd>→</kbd> on a Mac keyboard.
+
+After installing a newer version, macOS no longer recognises it as the ClaudeDo it gave those permissions to, even where the switches still show on: remove ClaudeDo with **−** under Accessibility and Screen & System Audio Recording, and allow it again.
+
+**Build the download.** With the Xcode command line tools, CMake (`brew install cmake`), Rust, the Tauri CLI and Node.js from the official installer of nodejs.org (it goes into the app; Homebrew's needs libraries of Homebrew) installed, and the speech model in `src-tauri/voice/`:
+
+```bash
+tools/mac-dist.sh
+```
+
+The DMG lands in `release/`.
 
 <br>
 

@@ -13,14 +13,26 @@ cmake = "0.1"
 cc = "1"
 
 [dependencies]
-tauri = { version = "2", features = ["tray-icon", "image-png"] }
+# macos-private-api: the see-through windows over the screens (veil.rs) on
+# macOS; it changes nothing on Windows
+tauri = { version = "2", features = ["tray-icon", "image-png", "macos-private-api"] }
 tauri-plugin-single-instance = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # the microphone, only while the user talks instead of types (voice.rs)
 cpal = "0.16"
 
-[dependencies.windows]
+# macOS: keys and mouse (CGEvent), windows in front, the Keychain for the
+# vault key, process groups for the stop
+[target.'cfg(target_os = "macos")'.dependencies]
+core-graphics = "0.24"
+core-foundation = "0.10"
+security-framework = "3"
+chacha20poly1305 = "0.10"
+libc = "0.2"
+tauri-plugin-global-shortcut = "2"
+
+[target.'cfg(windows)'.dependencies.windows]
 version = "0.62"
 features = [
   "Win32_Foundation",

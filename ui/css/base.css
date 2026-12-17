@@ -23,8 +23,9 @@
   --accent-hi: #b592ff;  /* the accent as small text */
   --on-accent: #ffffff;
   --accent-rgb: 145 70 255;
-  /* The colour of the theme in ten tones, darkest first (themes.js). These
-     are violet, the theme ClaudeDo starts in; the chosen theme sets them all. */
+  /* The picked colour in ten tones, from close to the window to far from it
+     (themes.js). These are violet in a dark window, as ClaudeDo starts; the
+     page sets them all, and every colour above, as soon as it has the settings. */
   --tone-0: #22004a;
   --tone-1: #350e66;
   --tone-2: #4400aa;
@@ -35,17 +36,26 @@
   --tone-7: #b592ff;
   --tone-8: #d2c3ff;
   --tone-9: #ede7ff;
-  --stop: #ff3d5a;       /* only for the emergency stop and what failed: the same in every theme */
+  --stop: #ff3d5a;       /* only for the emergency stop and what failed: always this red, darker in a light window */
 
   --font-ui: "Inter", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
   /* What Claude says: the typeface the Claude app calls "Dyslexic friendly".
      It comes with the program, so it is always there; a character it does
      not have is taken from the typeface of the window. */
   --font-read: "OpenDyslexic", "Inter", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
-  --font-mono: "Cascadia Mono", "Cascadia Code", Consolas, monospace;
+  /* Cascadia and Consolas come with Windows; a Mac has SF Mono (ui-monospace) and Menlo */
+  --font-mono: "Cascadia Mono", "Cascadia Code", Consolas, ui-monospace, "SF Mono", Menlo, monospace;
 
   --gap: 16px;
   --ease: 0.12s;
+}
+
+/* The typeface the user picked in the settings (the root's data-font):
+   OpenDyslexic for what Claude says is the one above. */
+:root[data-font="inter"] { --font-read: var(--font-ui); }
+:root[data-font="system"] {
+  --font-ui: -apple-system, BlinkMacSystemFont, system-ui, "Segoe UI Variable Text", "Segoe UI", sans-serif;
+  --font-read: var(--font-ui);
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -62,6 +72,7 @@
   color: var(--text);
   font: 400 13px / 20px var(--font-ui);
   font-synthesis: none;
+  -webkit-user-select: none;
   user-select: none;
 }
 

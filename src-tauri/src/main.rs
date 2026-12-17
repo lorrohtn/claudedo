@@ -92,6 +92,7 @@ mod veil;
 mod voice;
 mod watch;
 
+#[cfg(windows)]
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -103,8 +104,11 @@ use tauri::menu::{MenuBuilder, MenuItemBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::window::Color;
 use tauri::{AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
+#[cfg(windows)]
 use windows::Win32::Foundation::{COLORREF, HWND};
+#[cfg(windows)]
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND};
+#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowDisplayAffinity, GetWindowLongPtrW, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE, HWND_TOPMOST, LWA_ALPHA,
     SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WS_EX_TOOLWINDOW,
@@ -120,6 +124,11 @@ const WORKING: &str = "Claude is working. Wait until it is done, or stop it with
 /// How long the main thread gets to put the window away and to mark the
 /// screens, before the call that waits for it is refused.
 const AWAY: Duration = Duration::from_secs(5);
+/// What the switch that starts ClaudeDo with the system is called, in the log.
+#[cfg(not(target_os = "macos"))]
+const AUTOSTART: &str = "start with Windows";
+#[cfg(target_os = "macos")]
+const AUTOSTART: &str = "open at login";
 
 /// Where a run stands.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
@@ -354,6 +363,27 @@ fn delete_chat(app: AppHandle, shared: State<'_, Shared>, id: String) -> Result<
     Ok(())
 }
 
+// ---------------------------------------------------------------- pinned tasks
+
+#[tauri::command(async)]
+fn list_pins(shared: State<'_, Shared>) -> Vec<store::Pin> {
+    shared.store.pins()
+}
+
+#[tauri::command(async)]
+fn save_pin(app: AppHandle, shared: State<'_, Shared>, id: Option<String>, name: String, text: String) -> Result<Vec<store::Pin>, String> {
+    let pins = shared.store.save_pin(id.as_deref(), &name, &text)?;
+    emit(&app, json!({ "type": "pins" }));
+    Ok(pins)
+}
+
+#[tauri::command(async)]
+fn delete_pin(app: AppHandle, shared: State<'_, Shared>, id: String) -> Result<Vec<store::Pin>, String> {
+    let pins = shared.store.delete_pin(&id)?;
+    emit(&app, json!({ "type": "pins" }));
+    Ok(pins)
+}
+
 // ---------------------------------------------------------------- settings
 
 #[tauri::command]
@@ -429,10 +459,10 @@ fn save_settings(app: AppHandle, shared: State<'_, Shared>, settings: Settings) 
     if next.voice != current.voice {
         log::line(&format!("settings: talking is now in {}", next.voice_in_a_word()));
     }
-    if next.theme != current.theme {
-        log::line(&format!("settings: the colour is now {}", next.theme));
+    if next.theme != current.theme || next.light != current.light {
+        log::line(&format!("settings: the colour is now {} at lightness {}", next.theme, next.light));
         if let Some(win) = app.get_webview_window("main") {
-            paint_edge(&win, &next.theme);
+            paint_edge(&win, &next.theme, next.light);
         }
     }
     if next.auto_send != current.auto_send {
@@ -463,7 +493,7 @@ fn set_autostart(shared: State<'_, Shared>, on: bool) -> Result<autostart::Autos
         return Err("Settings are locked while Claude is working.".into());
     }
     let now = autostart::set(on)?;
-    log::line(&format!("settings: start with Windows is now {}", if on { "on" } else { "off" }));
+    log::line(&format!("settings: {AUTOSTART} is now {}", if on { "on" } else { "off" }));
     // the user's own flip is written down, so the next start does not take it for someone else's
     shared.store.set_autostart_seen(now.is_on());
     shared.autostart_dropped.store(false, Ordering::Relaxed);
@@ -881,6 +911,7 @@ fn unlock(app: AppHandle, shared: State<'_, Shared>) {
 
 // ---------------------------------------------------------------- the window
 
+#[cfg(windows)]
 pub(crate) fn hw(win: &WebviewWindow) -> Option<HWND> {
     let raw = win.hwnd().ok()?.0 as isize;
     if raw == 0 {
@@ -900,7 +931,17 @@ fn screen_scale(win: &WebviewWindow, bounds: Bounds) -> Option<f64> {
     monitors
         .iter()
         .find(|monitor| {
-            let (at, size) = (monitor.position(), monitor.size());
+            let (at, size) = (*monitor.position(), *monitor.size());
+            // On macOS the bounds are kept in points (`remember_bounds`), and
+            // so is the place of a screen: its pixels are that screen's
+            // points times its own scale, so the pixels of two screens with
+            // another scale overlap and say nothing about where a window is.
+            #[cfg(target_os = "macos")]
+            let (at, size) = {
+                let scale = monitor.scale_factor();
+                let (at, size) = (at.to_logical::<f64>(scale), size.to_logical::<f64>(scale));
+                (PhysicalPosition::new(at.x.round() as i32, at.y.round() as i32), tauri::PhysicalSize::new(size.width.round() as u32, size.height.round() as u32))
+            };
             x >= at.x && x < at.x + size.width as i32 && y >= at.y && y < at.y + size.height as i32
         })
         .map(|monitor| monitor.scale_factor())
@@ -919,6 +960,8 @@ fn unscaled(pixels: u32, scale: f64) -> f64 {
 /// the same, except for a window that was moved to a screen with another
 /// scale while Windows has not made it larger or smaller yet: it does that
 /// at a moment of its own, and keeps the unscaled size when it does.
+// on macOS the bounds are kept in points, and only the tests ask this there
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn on_screen(inner: (u32, u32), now: f64, screen: f64) -> (u32, u32) {
     let scaled = |pixels: u32| (unscaled(pixels, now) * screen).round().max(1.0) as u32;
     (scaled(inner.0), scaled(inner.1))
@@ -946,6 +989,17 @@ fn restore_bounds(win: &WebviewWindow, bounds: Bounds) -> Option<f64> {
         log::line("window: the place it last stood in is on no screen now, so it opens in the middle");
         return None;
     };
+    // On macOS the bounds are points (`remember_bounds`). A place in pixels
+    // would be turned into points by the scale of the screen the new window
+    // was made on, not by that of the screen it goes to, and could put the
+    // window beside every screen.
+    if cfg!(target_os = "macos") {
+        let _ = win.set_position(tauri::LogicalPosition::new(bounds.x, bounds.y));
+        let _ = win.set_size(LogicalSize::new(f64::from(bounds.width), f64::from(bounds.height)));
+        log::line(&format!("window: put back at {},{} as {} x {} points, on a screen scaled {:.0}%", bounds.x, bounds.y, bounds.width, bounds.height, scale * 100.0));
+        // what `settle_bounds` compares and sets again is points as well: one to a point
+        return Some(1.0);
+    }
     let _ = win.set_position(PhysicalPosition::new(bounds.x, bounds.y));
     let _ = win.set_size(LogicalSize::new(unscaled(bounds.width, scale), unscaled(bounds.height, scale)));
     log::line(&format!("window: put back at {},{} as {} x {}, on a screen scaled {:.0}%", bounds.x, bounds.y, bounds.width, bounds.height, scale * 100.0));
@@ -981,13 +1035,18 @@ fn settle_bounds(app: &AppHandle, bounds: Bounds, scale: f64) {
     });
 }
 
-/// Dress what Windows itself draws of the window in the colours of a theme:
+/// Dress what Windows itself draws of the window in the colour that was picked:
 /// the thin edge around it, in the colour of the lines inside, and what is
 /// behind the page.
-fn paint_edge(win: &WebviewWindow, theme: &str) {
-    let (ink, [r, g, b]) = store::surface(theme);
+fn paint_edge(win: &WebviewWindow, theme: &str, light: u8) {
+    let (ink, edge) = store::surface(theme, light);
     let _ = win.set_background_color(Some(Color(ink[0], ink[1], ink[2], 255)));
+    // on macOS the edge of the window is the system's own
+    #[cfg(not(windows))]
+    let _ = edge;
+    #[cfg(windows)]
     if let Some(h) = hw(win) {
+        let [r, g, b] = edge;
         // Windows writes the colour blue first
         let edge = COLORREF(u32::from(b) << 16 | u32::from(g) << 8 | u32::from(r));
         unsafe {
@@ -998,8 +1057,8 @@ fn paint_edge(win: &WebviewWindow, theme: &str) {
 
 /// Make the window. It is made hidden; `show` brings it up.
 fn build_window(app: &AppHandle, bounds: Option<Bounds>) -> tauri::Result<WebviewWindow> {
-    let theme = app.state::<Shared>().settings.lock().map(|settings| settings.theme.clone()).unwrap_or_default();
-    let (ink, _) = store::surface(&theme);
+    let (theme, light) = app.state::<Shared>().settings.lock().map(|settings| (settings.theme.clone(), settings.light)).unwrap_or_default();
+    let (ink, _) = store::surface(&theme, light);
     let win = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
         .title("ClaudeDo")
         .decorations(false)
@@ -1017,13 +1076,15 @@ fn build_window(app: &AppHandle, bounds: Option<Bounds>) -> tauri::Result<Webvie
         // the colour of the page, so the window is never white while the page loads
         .background_color(Color(ink[0], ink[1], ink[2], 255))
         .build()?;
+    // on macOS the corners are left as the system draws them
+    #[cfg(windows)]
     if let Some(h) = hw(&win) {
         unsafe {
             let round = DWMWCP_ROUND;
             let _ = DwmSetWindowAttribute(h, DWMWA_WINDOW_CORNER_PREFERENCE, &round as *const _ as *const c_void, 4);
         }
     }
-    paint_edge(&win, &theme);
+    paint_edge(&win, &theme, light);
     if let Some(bounds) = bounds {
         if let Some(scale) = restore_bounds(&win, bounds) {
             settle_bounds(app, bounds, scale);
@@ -1038,13 +1099,25 @@ fn build_window(app: &AppHandle, bounds: Option<Bounds>) -> tauri::Result<Webvie
 /// a window that was never shown since the start is one.
 fn remember_bounds(app: &AppHandle, win: &WebviewWindow) {
     let (Ok(at), Ok(size)) = (win.outer_position(), win.inner_size()) else { return };
+    #[cfg(not(target_os = "macos"))]
     let seen = Bounds { x: at.x, y: at.y, width: size.width, height: size.height };
     let now = win.scale_factor().ok().filter(|now| now.is_finite() && *now > 0.0);
+    #[cfg(not(target_os = "macos"))]
     let (width, height) = match (now, screen_scale(win, seen)) {
         (Some(now), Some(screen)) => on_screen((size.width, size.height), now, screen),
         _ => (size.width, size.height),
     };
+    #[cfg(not(target_os = "macos"))]
     let bounds = Bounds { width, height, ..seen };
+    // On macOS in points, the measure macOS places windows in: the pixels the
+    // windowing library gives are the window's points times the scale of the
+    // screen it is on, and mean another place on a screen with another scale.
+    #[cfg(target_os = "macos")]
+    let bounds = {
+        let Some(now) = now else { return };
+        let (at, size) = (at.to_logical::<f64>(now), size.to_logical::<f64>(now));
+        Bounds { x: at.x.round() as i32, y: at.y.round() as i32, width: size.width.round() as u32, height: size.height.round() as u32 }
+    };
     let shared = app.state::<Shared>();
     let Ok(mut settings) = shared.settings.lock() else { return };
     if settings.window != Some(bounds) {
@@ -1056,6 +1129,7 @@ fn remember_bounds(app: &AppHandle, win: &WebviewWindow) {
 /// Put a window on the screen without giving it the keyboard, or take it off
 /// again, by asking Windows directly. For the window while it is dressed for
 /// a run, and for the windows that lie over the screens (veil.rs).
+#[cfg(windows)]
 pub(crate) fn glass(win: &WebviewWindow, up: bool) {
     if let Some(h) = hw(win) {
         unsafe {
@@ -1068,6 +1142,7 @@ pub(crate) fn glass(win: &WebviewWindow, up: bool) {
 /// Windows draws such a window only once it was told how solid it is. This
 /// says: as solid as what it shows, nothing taken off. It comes after the
 /// window was made one the mouse goes through.
+#[cfg(windows)]
 pub(crate) fn solid(win: &WebviewWindow) {
     if let Some(h) = hw(win) {
         unsafe {
@@ -1082,6 +1157,7 @@ pub(crate) fn solid(win: &WebviewWindow) {
 /// the keyboard and without moving it. A menu, a tooltip or the taskbar that
 /// came up after it would otherwise lie over what is drawn in it. Windows is
 /// asked and not waited for, so this can be said from any thread.
+#[cfg(windows)]
 pub(crate) fn on_top(win: &WebviewWindow) {
     if let Some(h) = hw(win) {
         unsafe {
@@ -1096,6 +1172,7 @@ pub(crate) fn on_top(win: &WebviewWindow) {
 /// window a tool window. This is done while the window is off the screen, and
 /// after the last thing the windowing library changes about it: the library
 /// writes the whole set of marks anew each time and would leave this one out.
+#[cfg(windows)]
 pub(crate) fn aside(win: &WebviewWindow) {
     if let Some(h) = hw(win) {
         unsafe {
@@ -1108,10 +1185,141 @@ pub(crate) fn aside(win: &WebviewWindow) {
 /// Does Windows leave the window out of every picture of the screen? Windows
 /// itself is asked, because the windowing library does not say whether its
 /// request for that was taken.
+#[cfg(windows)]
 pub(crate) fn out_of_pictures(win: &WebviewWindow) -> bool {
     let Some(h) = hw(win) else { return false };
     let mut affinity = 0u32;
     unsafe { GetWindowDisplayAffinity(h, &mut affinity).is_ok() && affinity == WDA_EXCLUDEFROMCAPTURE.0 }
+}
+
+// ---------------------------------------------------------------- the same on macOS
+//
+// The windowing library does most of it: always on top, shown and hidden,
+// the mouse let through, kept out of pictures (NSWindow sharingType none).
+// What it has no call for is asked of AppKit directly (`appkit`): the level
+// the windows over the screens float at, on which Spaces they are, whether
+// a window is kept out of pictures, and showing ClaudeDo's windows again
+// without making ClaudeDo the application in use.
+
+/// The few things of AppKit the windowing library has no call for, asked of
+/// the Objective-C runtime directly. Only ever on the main thread.
+#[cfg(target_os = "macos")]
+mod appkit {
+    use std::ffi::{c_char, c_void, CStr};
+
+    #[link(name = "objc", kind = "dylib")]
+    extern "C" {
+        fn objc_getClass(name: *const c_char) -> *mut c_void;
+        fn sel_registerName(name: *const c_char) -> *const c_void;
+        fn objc_msgSend();
+    }
+
+    /// NSScreenSaverWindowLevel: above menus, the Dock and the menu bar.
+    pub const OVER_ALL: usize = 1000;
+    /// NSWindowCollectionBehavior: on every Space, stays where it is when
+    /// the Space changes, passed by when the user cycles through windows, and
+    /// beside an application that fills the screen.
+    pub const EVERYWHERE: usize = (1 << 0) | (1 << 4) | (1 << 6) | (1 << 8);
+
+    unsafe fn sel(name: &CStr) -> *const c_void {
+        sel_registerName(name.as_ptr())
+    }
+
+    /// The one NSApplication of this program.
+    pub unsafe fn app() -> *mut c_void {
+        let class = objc_getClass(c"NSApplication".as_ptr());
+        if class.is_null() {
+            return class;
+        }
+        get(class, c"sharedApplication") as *mut c_void
+    }
+
+    /// Send a message without anything in it.
+    pub unsafe fn call(to: *mut c_void, name: &CStr) {
+        if to.is_null() {
+            return;
+        }
+        let send: unsafe extern "C" fn(*mut c_void, *const c_void) = std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+        send(to, sel(name));
+    }
+
+    /// Send a message with one whole number in it (an NSInteger or an NSUInteger).
+    pub unsafe fn set(to: *mut c_void, name: &CStr, value: usize) {
+        if to.is_null() {
+            return;
+        }
+        let send: unsafe extern "C" fn(*mut c_void, *const c_void, usize) = std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+        send(to, sel(name), value);
+    }
+
+    /// Ask for something that is a whole number or an object.
+    pub unsafe fn get(of: *mut c_void, name: &CStr) -> usize {
+        if of.is_null() {
+            return 0;
+        }
+        let send: unsafe extern "C" fn(*mut c_void, *const c_void) -> usize = std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+        send(of, sel(name))
+    }
+}
+
+/// Put a window on the screen without giving it the keyboard, or take it off
+/// again. ClaudeDo may have been hidden as an application when its window
+/// went away (`hide`): it comes back without becoming the application in
+/// use, so the keyboard stays where it is.
+#[cfg(target_os = "macos")]
+pub(crate) fn glass(win: &WebviewWindow, up: bool) {
+    if up {
+        unsafe { appkit::call(appkit::app(), c"unhideWithoutActivation") };
+        // a window that cannot become the key window is only laid in front
+        let _ = win.show();
+    } else {
+        let _ = win.hide();
+    }
+}
+
+/// Nothing to do on macOS: a window the mouse goes through is drawn as it is.
+#[cfg(target_os = "macos")]
+pub(crate) fn solid(_win: &WebviewWindow) {}
+
+/// Lay a window over the others in its level, without giving it the keyboard
+/// and without moving it; only a window that is on the screen. Can be said
+/// from any thread: AppKit is asked on the main thread.
+#[cfg(target_os = "macos")]
+pub(crate) fn on_top(win: &WebviewWindow) {
+    let window = win.clone();
+    let _ = win.run_on_main_thread(move || {
+        let Ok(ns) = window.ns_window() else { return };
+        unsafe {
+            if appkit::get(ns, c"isVisible") & 0xff != 0 {
+                appkit::call(ns, c"orderFrontRegardless");
+            }
+        }
+    });
+}
+
+/// Nothing to do on macOS: ClaudeDo has no Dock icon (`main`), so the
+/// application switcher passes all of its windows by.
+#[cfg(target_os = "macos")]
+pub(crate) fn aside(_win: &WebviewWindow) {}
+
+/// Does macOS leave the window out of pictures of the screen? AppKit is
+/// asked for its sharing type: none (0) is out of them.
+#[cfg(target_os = "macos")]
+pub(crate) fn out_of_pictures(win: &WebviewWindow) -> bool {
+    let Ok(ns) = win.ns_window() else { return false };
+    unsafe { appkit::get(ns, c"sharingType") == 0 }
+}
+
+/// A window over a screen (veil.rs) floats above everything there: menus,
+/// the Dock, the menu bar and an application that fills the screen, on
+/// every Space. Runs on the main thread.
+#[cfg(target_os = "macos")]
+pub(crate) fn over_all(win: &WebviewWindow) {
+    let Ok(ns) = win.ns_window() else { return };
+    unsafe {
+        appkit::set(ns, c"setLevel:", appkit::OVER_ALL);
+        appkit::set(ns, c"setCollectionBehavior:", appkit::EVERYWHERE);
+    }
 }
 
 fn show(app: &AppHandle) {
@@ -1127,17 +1335,25 @@ fn show(app: &AppHandle) {
         }
         glass(&win, true);
     } else {
+        // ClaudeDo may have been hidden as an application when the window went away
+        #[cfg(target_os = "macos")]
+        let _ = app.show();
         let _ = win.unminimize();
         let _ = win.show();
         app.state::<Shared>().up.store(true, Ordering::SeqCst);
         // Windows is asked, plainly, to put the window in front. The windowing
         // library's own set_focus is not used: when Windows refuses, that call
         // presses the Alt key for the user, and this window never does that.
+        #[cfg(windows)]
         if let Some(h) = hw(&win) {
             unsafe {
                 let _ = SetForegroundWindow(h);
             }
         }
+        // On macOS that call makes ClaudeDo the application in use, which
+        // is what the user asked for, and presses no key.
+        #[cfg(target_os = "macos")]
+        let _ = win.set_focus();
     }
     emit(app, json!({ "type": "shown" }));
 }
@@ -1153,6 +1369,11 @@ fn hide(app: &AppHandle) {
         glass(&win, false);
     } else {
         let _ = win.hide();
+        // On macOS the keyboard goes back to the application the user was
+        // in only once ClaudeDo itself steps aside. Its windows over the
+        // screens come back without it (`glass`).
+        #[cfg(target_os = "macos")]
+        let _ = app.hide();
         shared.up.store(false, Ordering::SeqCst);
         // nobody is typing a task in a window that is away
         shared.engine.cool("the window was put away");
@@ -1252,6 +1473,16 @@ pub(crate) fn mic_key(app: &AppHandle) {
     emit(app, json!({ "type": "mic" }));
 }
 
+/// ClaudeDo was started a second time: the window of the first comes up. On
+/// macOS the plugin that hears of it calls on a thread of its own, and the
+/// window and AppKit (`glass`, `out_of_pictures`) are the main thread's work.
+fn second_start(app: &AppHandle) {
+    #[cfg(not(target_os = "macos"))]
+    show(app);
+    #[cfg(target_os = "macos")]
+    on_main(app, show);
+}
+
 #[tauri::command]
 fn hide_window(app: AppHandle) {
     hide(&app);
@@ -1313,6 +1544,55 @@ fn quit_app(app: AppHandle) {
     quit(&app);
 }
 
+/// The menu bar draws a picture that is taller than itself as tall as it is
+/// (22 points), and the 32 x 32 picture is: its letters would fill the bar
+/// from edge to edge, larger than every icon beside them. A see-through edge
+/// around it brings them to 16 points, two pixels a point on a Retina screen.
+#[cfg(target_os = "macos")]
+fn menu_bar_icon(icon: &tauri::image::Image<'_>) -> tauri::image::Image<'static> {
+    let (width, height) = (icon.width() as usize, icon.height() as usize);
+    let side = (height * 22).div_ceil(16);
+    let (wide, high) = (width + (side - height), side);
+    let (left, top) = ((wide - width) / 2, (high - height) / 2);
+    let mut rgba = vec![0u8; wide * high * 4];
+    for (row, line) in icon.rgba().chunks_exact(width * 4).enumerate().take(height) {
+        let at = ((top + row) * wide + left) * 4;
+        rgba[at..at + width * 4].copy_from_slice(line);
+    }
+    tauri::image::Image::new_owned(rgba, wide as u32, high as u32)
+}
+
+/// macOS's permissions for Claude's mouse, keys and pictures of the screen.
+#[cfg(target_os = "macos")]
+mod permissions {
+    use core_foundation::base::TCFType;
+    use core_foundation::boolean::CFBoolean;
+    use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
+    use core_foundation::string::{CFString, CFStringRef};
+
+    #[link(name = "ApplicationServices", kind = "framework")]
+    extern "C" {
+        static kAXTrustedCheckOptionPrompt: CFStringRef;
+        fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> bool;
+    }
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGPreflightScreenCaptureAccess() -> bool;
+        fn CGRequestScreenCaptureAccess() -> bool;
+    }
+
+    /// Has ClaudeDo Accessibility and Screen Recording? Where not, macOS
+    /// shows its prompt, which also puts ClaudeDo on the list in System
+    /// Settings, switched off.
+    pub fn ask() -> (bool, bool) {
+        let key = unsafe { CFString::wrap_under_get_rule(kAXTrustedCheckOptionPrompt) };
+        let options = CFDictionary::from_CFType_pairs(&[(key, CFBoolean::true_value())]);
+        let accessibility = unsafe { AXIsProcessTrustedWithOptions(options.as_concrete_TypeRef()) };
+        let screen = unsafe { CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() };
+        (accessibility, screen)
+    }
+}
+
 fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let open = MenuItemBuilder::with_id("open", "Open ClaudeDo").build(app)?;
     let quit_item = MenuItemBuilder::with_id("quit", "Quit ClaudeDo").build(app)?;
@@ -1331,8 +1611,17 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
                 show(tray.app_handle());
             }
         });
+    #[cfg(not(target_os = "macos"))]
     if let Some(icon) = app.default_window_icon() {
         tray = tray.icon(icon.clone());
+    }
+    // on macOS the icon in the menu bar is the small picture, as a PNG
+    #[cfg(target_os = "macos")]
+    {
+        match tauri::image::Image::from_bytes(include_bytes!("../icons/32x32.png")) {
+            Ok(icon) => tray = tray.icon(menu_bar_icon(&icon)),
+            Err(e) => log::line(&format!("tray icon: the picture could not be read: {e}")),
+        }
     }
     tray.build(app)?;
     Ok(())
@@ -1360,7 +1649,7 @@ fn main() {
         // the windowing library then does not ask Windows for raw keyboard and mouse input
         .device_event_filter(tauri::DeviceEventFilter::Always)
         // a second start only brings up the window of the first
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show(app)))
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| second_start(app)))
         .invoke_handler(only_main(tauri::generate_handler![
             list_chats,
             load_chat,
@@ -1371,6 +1660,9 @@ fn main() {
             voice_stop,
             voice_cancel,
             delete_chat,
+            list_pins,
+            save_pin,
+            delete_pin,
             get_settings,
             save_settings,
             get_autostart,
@@ -1410,11 +1702,26 @@ fn main() {
             }
         })
         .setup(|app| {
+            // like the tray program it is on Windows: no icon in the Dock and
+            // no place in the application switcher, only the one in the menu bar
+            #[cfg(target_os = "macos")]
+            app.set_activation_policy(tauri::ActivationPolicy::Accessory);
             let handle = app.handle().clone();
             let dir = app.path().app_data_dir()?;
             let store = Store::open(dir.clone());
             log::open(&dir);
             log::line(&format!("claudedo {} starts", app.package_info().version));
+            // macOS: Claude needs Accessibility (mouse, keys, reading windows)
+            // and Screen Recording (pictures of the screen). Where either is
+            // missing, macOS's own prompts for them are shown at the start.
+            // ClaudeDo asks itself, not through the engine's helper: then
+            // macOS lists ClaudeDo under both, also after it was taken off
+            // the list with −.
+            #[cfg(target_os = "macos")]
+            std::thread::spawn(|| {
+                let (accessibility, screen) = permissions::ask();
+                log::line(&format!("macos: accessibility {}, screen recording {}", if accessibility { "allowed" } else { "asked for" }, if screen { "allowed" } else { "asked for" }));
+            });
 
             let mut settings = store.settings();
             if settings.renewed() {
@@ -1442,12 +1749,12 @@ fn main() {
                 Ok(now) => {
                     let dropped = autostart::dropped(store.autostart_seen(), now.is_on());
                     let more = if dropped { ". It was on when ClaudeDo last looked, and ClaudeDo did not switch it off" } else { "" };
-                    log::line(&format!("settings: start with Windows is {}{more}", if now.is_on() { "on" } else { "off" }));
+                    log::line(&format!("settings: {AUTOSTART} is {}{more}", if now.is_on() { "on" } else { "off" }));
                     store.set_autostart_seen(now.is_on());
                     dropped
                 }
                 Err(e) => {
-                    log::line(&format!("settings: how start with Windows stands could not be read: {e}"));
+                    log::line(&format!("settings: how {AUTOSTART} stands could not be read: {e}"));
                     false
                 }
             };
@@ -1479,6 +1786,13 @@ fn main() {
         .expect("claudedo could not start");
 
     app.run(|_app, event| {
+        // macOS starts no second ClaudeDo when the user opens it again (from
+        // the Finder, Spotlight or Launchpad): it tells the one that runs,
+        // and that one brings up its window
+        #[cfg(target_os = "macos")]
+        if let tauri::RunEvent::Reopen { .. } = &event {
+            show(_app);
+        }
         // a window that is put away is no reason to quit: ClaudeDo waits in the tray
         if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
             if code.is_none() {
@@ -1533,6 +1847,24 @@ mod tests {
             window.rescale(screen);
         }
         on_screen(window.inner, window.scale, screen)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_menu_bar_icon_is_drawn_at_16_of_its_22_points() {
+        let solid = vec![255u8; 32 * 32 * 4];
+        let icon = menu_bar_icon(&tauri::image::Image::new(&solid, 32, 32));
+        assert_eq!((icon.width(), icon.height()), (44, 44));
+        let alpha = |x: usize, y: usize| icon.rgba()[(y * 44 + x) * 4 + 3];
+        // the picture itself in the middle, as it was
+        assert_eq!((alpha(6, 6), alpha(37, 6), alpha(6, 37), alpha(37, 37), alpha(21, 21)), (255, 255, 255, 255, 255));
+        // and a see-through edge of 6 pixels around it
+        assert_eq!((alpha(5, 6), alpha(6, 5), alpha(38, 37), alpha(37, 38), alpha(0, 0), alpha(43, 43)), (0, 0, 0, 0, 0, 0));
+        // with the real picture as well
+        let real = tauri::image::Image::from_bytes(include_bytes!("../icons/32x32.png")).unwrap();
+        let icon = menu_bar_icon(&real);
+        assert_eq!((icon.width(), icon.height()), (44, 44));
+        assert_eq!(icon.rgba().len(), 44 * 44 * 4);
     }
 
     const SCALES: [f64; 9] = [1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5, 3.0, 3.5];

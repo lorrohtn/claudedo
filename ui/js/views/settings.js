@@ -1,6 +1,9 @@
-import { h } from '../dom.js';
+import { h, keyName } from '../dom.js';
 import { spoken, spokenChoices } from '../voice.js';
-import { THEMES, theme } from '../themes.js';
+import { hexOf, toWheel, fromWheel } from '../themes.js';
+
+/** ClaudeDo runs on a Mac: the parts and the words of macOS. */
+const MAC = /Mac/.test(navigator.platform || navigator.userAgent);
 
 // The parts a task needs, under the names the program reports them by, and
 // what brings a missing one in. `engine` is what the program said: it knows
@@ -10,9 +13,13 @@ const PARTS = [
   ['link', 'Claude Agent SDK', (engine) => (engine.folderFound
     ? `Open a terminal in ${engine.folder} and run: npm install`
     : `ClaudeDo's engine folder, with sidecar.mjs and package.json in it, belongs at ${engine.folder}`)],
-  ['claude', 'Claude Code', () => 'Comes with the Claude Agent SDK. Without that: install Claude Code for this Windows account.'],
-  ['windowsMcp', 'Windows-MCP', () => 'Run in a terminal: uv tool install windows-mcp'],
-  ['keys', 'Typing script', (engine) => `ClaudeDo's own keys.ps1 belongs in ${engine.folder}, unchanged, and needs Windows PowerShell. Installing ClaudeDo again puts it back.`],
+  ['claude', 'Claude Code', () => (MAC ? 'Comes with the Claude Agent SDK. Without that: install Claude Code for this Mac account.' : 'Comes with the Claude Agent SDK. Without that: install Claude Code for this Windows account.')],
+  MAC
+    ? ['windowsMcp', 'Screen and mouse', (engine) => `mac-mcp.mjs and bin/mac-helper belong in ${engine.folder}. Building ClaudeDo again (cargo build) makes bin/mac-helper.`]
+    : ['windowsMcp', 'Windows-MCP', () => 'Run in a terminal: uv tool install windows-mcp'],
+  MAC
+    ? ['keys', 'Keyboard', () => 'Allow ClaudeDo in System Settings, Privacy & Security, Accessibility.']
+    : ['keys', 'Typing script', (engine) => `ClaudeDo's own keys.ps1 belongs in ${engine.folder}, unchanged, and needs Windows PowerShell. Installing ClaudeDo again puts it back.`],
 ];
 
 // What Claude may do on top of seeing the screen and using the mouse, the
@@ -21,30 +28,35 @@ const PARTS = [
 // the three that reach into this PC start switched off.
 const EXTRAS = [
   ['web', 'Search the web'],
-  ['powershell', 'Run PowerShell commands, start programs directly'],
+  ['powershell', MAC ? 'Run Terminal (zsh) commands, start programs directly' : 'Run PowerShell commands, start programs directly'],
   ['files', 'Read and write files directly'],
-  ['system', 'Change registry, end processes'],
+  ['system', MAC ? 'End processes' : 'Change registry, end processes'],
 ];
 const ABOUT_WEB = 'Search the web: Claude looks things up by itself, as it does in the Claude app. '
-  + 'The search runs at Anthropic, so what Claude searches for goes there. Nothing on this PC is touched by it.';
+  + `The search runs at Anthropic, so what Claude searches for goes there. Nothing on this ${MAC ? 'Mac' : 'PC'} is touched by it.`;
 
 const MODIFIERS = ['Control', 'Alt', 'Shift', 'Meta'];
+// Keys that are pressed on the way to a combination, or by mistake, and are no
+// part of one: the recorder goes on listening past them (fn and the globe key
+// on a Mac, Caps Lock everywhere).
+const PASSING = ['CapsLock', 'Fn', 'FnLock', 'Hyper', 'Super', 'Symbol', 'SymbolLock', 'NumLock', 'ScrollLock', 'AltGraph', 'OS', 'Unidentified', 'Dead', 'Process'];
 const NAMED = {
   Delete: 'Delete', Insert: 'Insert', Home: 'Home', End: 'End', PageUp: 'PageUp', PageDown: 'PageDown',
   Space: 'Space', Backspace: 'Backspace', ArrowUp: 'Up', ArrowDown: 'Down', ArrowLeft: 'Left', ArrowRight: 'Right',
 };
 // The keys that can be the hotkey with nothing held. The program has the same list.
 const ALONE = ['Home', 'End', 'Insert', 'PageUp', 'PageDown'];
-const NOT_A_HOTKEY = 'Use Ctrl, Alt or Win together with a key. On their own only Home, End, Insert, Page Up and Page Down can be the hotkey.';
+const NOT_A_HOTKEY = MAC ? 'Hold Cmd, Ctrl or Option (Shift may be held too) and press a letter, a digit, an F-key, Space or an arrow. On their own only Home (fn+←), End (fn+→), Page Up and Page Down can be the hotkey.' : 'Use Ctrl, Alt or Win together with a key. On their own only Home, End, Insert, Page Up and Page Down can be the hotkey.';
 
 const TEST = 'Test the Esc key';
-const ABOUT_TEST = 'Some windows keep the keyboard to themselves, a Remote Desktop in full screen for one. '
+const ABOUT_TEST = MAC ? 'Some windows may keep the keyboard to themselves. '
+  + 'The test listens for 10 seconds, so you can press Esc in the window Claude is going to work in.' : 'Some windows keep the keyboard to themselves, a Remote Desktop in full screen for one. '
   + 'ClaudeDo takes Remote Desktop out of full screen while Claude works, and puts it back after. '
   + 'The test listens for 10 seconds, so you can press Esc in the window Claude is going to work in.';
 const ABOUT_CLAUDE = 'Claude works through Claude Code, with a Claude sign-in that is ClaudeDo\'s own: the Claude app and Claude Code in a terminal keep theirs. '
   + 'ClaudeDo itself makes no connection to the internet.';
-const SIGNING_IN = 'Claude Code opened its sign-in in a console window. Finish it there and in your browser. This list is read again when that window closes.';
-const SWITCHING = 'ClaudeDo signed out, and Claude Code opened its sign-in in a console window. '
+const SIGNING_IN = MAC ? 'Claude Code opened its sign-in in Terminal. Finish it there and in your browser. This list is read again when that window closes.' : 'Claude Code opened its sign-in in a console window. Finish it there and in your browser. This list is read again when that window closes.';
+const SWITCHING = (MAC ? 'ClaudeDo signed out, and Claude Code opened its sign-in in Terminal. ' : 'ClaudeDo signed out, and Claude Code opened its sign-in in a console window. ')
   + 'Your browser signs in with the account claude.ai has open there: check that it is the one you want before you approve. '
   + 'This list is read again when that window closes.';
 // Claude Code's word for a subscription, as people know it
@@ -58,7 +70,7 @@ function whose(engine) {
   const org = engine.org && !engine.org.includes(engine.email) ? engine.org : '';
   return [engine.email, [plan, org].filter(Boolean).join(', ')].filter(Boolean).join(' · ');
 }
-const START_WITH_WINDOWS = 'Windows then starts ClaudeDo when you sign in, without its window. It waits in the tray for the hotkey. '
+const START_WITH_WINDOWS = MAC ? 'macOS then starts ClaudeDo when you log in, without its window. It waits in the menu bar for the hotkey. The switch puts one file in your own LaunchAgents folder.' : 'Windows then starts ClaudeDo when you sign in, without its window. It waits in the tray for the hotkey. '
   + 'The switch puts one line in your own Windows start-up list. On a managed PC, security software may report a program that does that.';
 const ABOUT_AHEAD = 'ClaudeDo then starts Claude Code and the engine as soon as you type a message, so the task begins a few seconds sooner. '
   + 'They get no task until you send one, and they are ended when you hide this window or stop typing for three minutes.';
@@ -74,9 +86,12 @@ const ABOUT_WATCH = 'While Claude waits for something that takes long, such as a
   + 'Off: no pictures, and a wait takes as long as Claude asked for.';
 const ABOUT_TALKING = 'The microphone button next to Send, or the microphone key under Keys, writes down what you say, so you can talk instead of type. '
   + 'What you say appears in grey while you talk, and turns white when you are done. '
-  + 'ClaudeDo does that on this PC: the microphone is open only while you record, and the sound is never saved or sent. '
+  + `ClaudeDo does that on this ${MAC ? 'Mac' : 'PC'}: the microphone is open only while you record, and the sound is never saved or sent. `
   + 'Pick the language you talk in. Auto tells it by ear, which takes a little longer.';
-const ABOUT_COLOUR = 'The window, the title, the background and the line around the screen while Claude works all take this colour, in ten tones of it.';
+const ABOUT_FONT = 'OpenDyslexic, the typeface the Claude app calls "Dyslexic friendly", is for what Claude says, and the rest of the window is in Inter. Inter and '
+  + (MAC ? 'San Francisco, the Mac\'s own,' : 'Segoe UI, the one of Windows,') + ' are for the whole window.';
+const ABOUT_COLOUR = 'Drag over the wheel to pick a colour; the middle is without colour. The window, the title, the background and the line around the screen while Claude works all take it. '
+  + 'Text is always kept clear enough to read: on a very light or very dark window the colour may be shown a little darker or lighter than you picked it.';
 const ABOUT_AUTO_SEND = 'On: when you end talking with the microphone button, the microphone key or Enter, '
   + 'the message is sent to Claude as soon as your words stand in the box, and Claude starts on it. '
   + 'Off: the text waits in the box, so you can read it and change it before you send it. Either way, Esc while you talk throws it all away.';
@@ -87,6 +102,9 @@ const tidy = (rules) => String(rules ?? '').replace(/\r\n?/g, '\n').trim();
 /** The keys of a keydown as "Ctrl+Alt+K" or "Home". '' while only modifiers are down, null when it cannot be a hotkey. */
 function combo(event) {
   if (MODIFIERS.includes(event.key)) return '';
+  // a key with no place of its own on the keyboard (fn, the globe key), or
+  // one that is no key of a combination: wait for the next
+  if (PASSING.includes(event.key) && !NAMED[event.code] && !/^(Key|Digit|F\d)/.test(event.code)) return '';
   const code = event.code;
   let key = NAMED[code];
   if (!key && /^Key[A-Z]$/.test(code)) key = code.slice(3);
@@ -98,6 +116,14 @@ function combo(event) {
   // Nothing held: only a few keys may be taken from every program like that.
   // Shift alone is not enough for any key.
   return !mods.length && ALONE.includes(key) ? key : null;
+}
+
+/** What a keydown was, said the way this keyboard names it: "Shift+K", "Cmd+/". */
+function heard(event) {
+  const mods = [event.ctrlKey && 'Ctrl', event.altKey && 'Alt', event.shiftKey && 'Shift', event.metaKey && 'Win'].filter(Boolean).map(keyName);
+  const code = event.code || '';
+  const key = NAMED[code] || code.replace(/^(Key|Digit)/, '') || event.key || '?';
+  return [...mods, key].join('+');
 }
 
 /** Is this hotkey one key with nothing held? Then no other program gets that key while ClaudeDo runs. */
@@ -115,9 +141,105 @@ export function settingsView(ctx) {
   const problem = h('p.banner.banner--bad', { role: 'alert' });
   // Each group keeps its own node, so reading one again never wipes what is
   // being typed in another.
-  const groups = Object.fromEntries(['claude', 'logins', 'stop', 'may', 'rules', 'talking', 'hotkey', 'startup', 'waiting', 'colour', 'background', 'about']
+  const groups = Object.fromEntries(['claude', 'logins', 'stop', 'may', 'rules', 'talking', 'hotkey', 'startup', 'waiting', 'colour', 'background', 'font', 'about']
     .map((name) => [name, h('section.group')]));
   el.append(lock, problem, ...Object.values(groups));
+
+  // ---------------------------------------------------------------- the colour, and how light the window is
+
+  // The wheel and the slider are made once and stay: a new node under the
+  // pointer would end a drag. While one is being moved the whole window goes
+  // along at once; what was picked is saved when it is let go.
+  let look = { theme: hexOf(settings.theme), light: settings.light || 0 };
+  let spot = toWheel(look.theme);   // kept apart from the colour: in the middle of the wheel a colour has no hue
+  let moving = false;               // picked but not saved yet
+  let later = 0;
+
+  const dot = h('span.wheel__dot', { 'aria-hidden': 'true' });
+  const wheel = h('div.wheel', { role: 'slider', tabindex: '0', 'aria-label': 'Colour', 'aria-valuemin': '0', 'aria-valuemax': '359', 'data-key': 'wheel' }, dot);
+  const slider = h('input.shine__slider', { type: 'range', min: '0', max: '100', step: '1', 'aria-label': 'Dark or light', 'data-key': 'light' });
+
+  function showLook() {
+    const turn = (spot.hue * Math.PI) / 180;
+    // red at the top, then clockwise, as the wheel is painted in app.css
+    dot.style.left = `${50 + 50 * spot.strength * Math.sin(turn)}%`;
+    dot.style.top = `${50 - 50 * spot.strength * Math.cos(turn)}%`;
+    dot.style.backgroundColor = fromWheel(spot);
+    wheel.setAttribute('aria-valuenow', String(Math.round(spot.hue) % 360));
+    wheel.setAttribute('aria-valuetext', `${Math.round(spot.hue) % 360} degrees, ${Math.round(spot.strength * 100)}% strong`);
+    wheel.setAttribute('aria-disabled', String(busy));
+    slider.disabled = busy;
+    if (Number(slider.value) !== look.light) slider.value = String(look.light);
+  }
+
+  function tryLook() {
+    moving = true;
+    ctx.dress(look);
+    showLook();
+  }
+
+  function keepLook() {
+    clearTimeout(later);
+    if (!moving) return;
+    moving = false;
+    if (look.theme !== hexOf(settings.theme) || look.light !== settings.light) save({ ...look });
+  }
+
+  function pick(next) {
+    spot = next;
+    look = { ...look, theme: fromWheel(spot) };
+    tryLook();
+  }
+
+  function pickAt(event) {
+    const box = wheel.getBoundingClientRect();
+    const x = (event.clientX - box.left) / (box.width / 2) - 1;
+    const y = (event.clientY - box.top) / (box.height / 2) - 1;
+    pick({ hue: ((Math.atan2(x, -y) * 180) / Math.PI + 360) % 360, strength: Math.min(1, Math.hypot(x, y)) });
+  }
+
+  wheel.addEventListener('pointerdown', (event) => {
+    if (busy || event.button !== 0) return;
+    wheel.setPointerCapture(event.pointerId);
+    pickAt(event);
+  });
+  wheel.addEventListener('pointermove', (event) => {
+    if (!busy && wheel.hasPointerCapture(event.pointerId)) pickAt(event);
+  });
+  wheel.addEventListener('lostpointercapture', keepLook);
+  wheel.addEventListener('keydown', (event) => {
+    const [turn, out] = { ArrowLeft: [-5, 0], ArrowRight: [5, 0], ArrowUp: [0, 0.05], ArrowDown: [0, -0.05] }[event.key] || [];
+    if (turn === undefined || busy) return;
+    event.preventDefault();
+    pick({ hue: (spot.hue + turn + 360) % 360, strength: Math.min(1, Math.max(0, spot.strength + out)) });
+    // one save for a run of key presses
+    clearTimeout(later);
+    later = setTimeout(keepLook, 400);
+  });
+  slider.addEventListener('input', () => {
+    look = { ...look, light: Number(slider.value) };
+    tryLook();
+  });
+  slider.addEventListener('change', keepLook);
+
+  groups.colour.append(heading('Colour'), wheel,
+    h('div.shine', null, h('span', { 'aria-hidden': 'true' }, 'Dark'), slider, h('span', { 'aria-hidden': 'true' }, 'Light')),
+    h('p.hint', null, ABOUT_COLOUR));
+
+  /** As the settings have it now, unless something newer is being picked. */
+  function paintColour() {
+    if (moving && !busy) {
+      ctx.dress(look);
+    } else {
+      // Claude began to work in the middle of a pick: what was not saved is let go
+      if (moving) ctx.dress(settings);
+      moving = false;
+      const colour = hexOf(settings.theme);
+      if (colour !== fromWheel(spot)) spot = toWheel(colour);
+      look = { theme: colour, light: settings.light || 0 };
+    }
+    showLook();
+  }
 
   /** Give a group its content again, and the keyboard back to the control that had it. */
   function fill(group, name, ...kids) {
@@ -353,11 +475,13 @@ export function settingsView(ctx) {
         'aria-checked': String(on),
         'data-key': 'autostart',
         onclick: () => setAutostart(!on),
-      }, 'Start with Windows', h('span.switch__track', { 'aria-hidden': 'true' })),
+      }, MAC ? 'Open at login' : 'Start with Windows', h('span.switch__track', { 'aria-hidden': 'true' })),
       autostart?.elsewhere ? [
-        h('p.hint.hint--bad.path', null, `Windows now starts something else under ClaudeDo's name when you sign in: ${autostart.elsewhere}`),
+        h('p.hint.hint--bad.path', null, MAC
+          ? `macOS now starts something else under ClaudeDo's name when you log in: ${autostart.elsewhere}`
+          : `Windows now starts something else under ClaudeDo's name when you sign in: ${autostart.elsewhere}`),
         h('div.actions', null,
-          h('button.btn', { type: 'button', disabled: still, 'data-key': 'autostart-clear', onclick: () => setAutostart(false) }, 'Remove that line')),
+          h('button.btn', { type: 'button', disabled: still, 'data-key': 'autostart-clear', onclick: () => setAutostart(false) }, MAC ? 'Remove it' : 'Remove that line')),
       ] : null,
       startupProblem,
       h('p.hint', null, START_WITH_WINDOWS),
@@ -411,7 +535,8 @@ export function settingsView(ctx) {
       kept = false;
       problem.textContent = String(err);
       ctx.field.setScene(settings.background);
-      ctx.dress(settings.theme);
+      ctx.dress(settings);
+      ctx.typeface(settings.font);
     }
     paintRest();
     // one of the saved settings has its switch under Start-up
@@ -430,7 +555,7 @@ export function settingsView(ctx) {
     let listening = false;
     const show = () => {
       const now = settings[field] || '';
-      const keys = now ? now.split('+') : [];
+      const keys = now ? now.split('+').map(keyName) : [];
       const isTaken = !listening && taken();
       button.classList.toggle('keys--listening', listening);
       button.setAttribute('aria-label', listening ? 'Press the new keys' : keys.length ? `${name} ${keys.join(' plus ')}. Change it.` : `${name}: none. Pick one.`);
@@ -442,12 +567,19 @@ export function settingsView(ctx) {
       note.classList.toggle('hint--bad', isTaken);
       note.textContent = listening
         ? (canBeNone ? 'Esc keeps the old keys. Backspace: no key.' : 'Esc keeps the old keys.')
+          + (MAC ? ' Cmd with Q, W, H, M, C, V, X, A or Z is macOS\'s own and never reaches ClaudeDo.' : '')
         : isTaken ? 'Another program has these keys. Pick other keys.'
           : about(now);
     };
     const end = () => { listening = false; show(); };
 
-    button.addEventListener('click', () => { listening = true; problem.textContent = ''; show(); });
+    button.addEventListener('click', () => {
+      listening = true;
+      problem.textContent = '';
+      show();
+      // WebKit on a Mac gives a clicked button no focus, so its keydown would never come
+      button.focus();
+    });
     button.addEventListener('blur', () => { if (listening) end(); });
     button.addEventListener('keydown', (event) => {
       if (!listening || event.key === 'Tab') return;
@@ -461,9 +593,15 @@ export function settingsView(ctx) {
       }
       const keys = combo(event);
       if (keys === '') return;
+      // keys that cannot be the hotkey: say what was heard, and go on
+      // listening, so the next try needs no click
+      if (keys === null) {
+        problem.textContent = `${heard(event)} cannot be the hotkey. ${NOT_A_HOTKEY}`;
+        return;
+      }
+      problem.textContent = '';
       end();
-      if (keys === null) problem.textContent = NOT_A_HOTKEY;
-      else if (keys !== settings[field]) save({ [field]: keys });
+      if (keys !== settings[field]) save({ [field]: keys });
     });
 
     show();
@@ -494,8 +632,8 @@ export function settingsView(ctx) {
     ];
   }
 
-  function choice(name, options, value, pick) {
-    return h('div.seg', { role: 'group', 'aria-label': name }, options.map(([id, label]) => h('button', {
+  function choice(name, options, value, pick, kind = 'div.seg') {
+    return h(kind, { role: 'group', 'aria-label': name }, options.map(([id, label]) => h('button', {
       type: 'button',
       disabled: busy,
       'aria-pressed': String(id === value),
@@ -552,35 +690,19 @@ export function settingsView(ctx) {
         onclick: () => save({ watch: !watch }),
       }, 'End a wait when the screen is ready', h('span.switch__track', { 'aria-hidden': 'true' })),
       h('p.hint', null, ABOUT_WATCH));
-    // One block per theme: a click dresses the whole window in it at once (0.4.11)
-    const wearing = theme(settings.theme);
-    const swatch = ([id, look]) => {
-      const block = h('button.swatch', {
-        type: 'button',
-        role: 'radio',
-        disabled: busy,
-        title: look.name,
-        'aria-label': look.name,
-        'aria-checked': String(look === wearing),
-        'data-key': `theme:${id}`,
-        onclick: () => {
-          if (look === wearing) return;
-          ctx.dress(id);
-          save({ theme: id });
-        },
-      }, h('span.swatch__ink', { 'aria-hidden': 'true' }), h('span.swatch__name', null, look.name));
-      // the window's own rules allow no style written in the page, only one set from here
-      look.tones.forEach((hex, step) => block.style.setProperty(`--swatch-${step}`, hex));
-      return block;
-    };
-    fill(groups.colour, 'Colour',
-      h('div.swatches', { role: 'radiogroup', 'aria-label': 'Colour' }, Object.entries(THEMES).map(swatch)),
-      h('p.hint', null, ABOUT_COLOUR));
+    paintColour();
     fill(groups.background, 'Background',
       choice('Background', ctx.field.scenes.map((name) => [name, capital(name)]), settings.background, (background) => {
         ctx.field.setScene(background);
         save({ background });
-      }));
+      }, 'div.seg.seg--grid'),
+      h('p.hint', null, 'Clear is a plain window, with nothing moving behind it.'));
+    fill(groups.font, 'Font',
+      choice('Font', [['dyslexic', 'OpenDyslexic'], ['inter', 'Inter'], ['system', MAC ? 'San Francisco' : 'Segoe UI']], settings.font || 'dyslexic', (font) => {
+        ctx.typeface(font);
+        save({ font });
+      }),
+      h('p.hint', null, ABOUT_FONT));
     fill(groups.about, 'About',
       h('p', null, `ClaudeDo ${ctx.info.version}`),
       h('p.hint.path', null, `Chats, settings, the vault and the log (claudedo.log) are kept in ${ctx.info.dataDir}`),
