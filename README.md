@@ -53,7 +53,7 @@ ClaudeDo is a small window for Windows that waits on top, out of the taskbar, un
 | **A&nbsp;vault&nbsp;for&nbsp;logins** | Logins are sealed with Windows DPAPI and, if you set one, a vault password. Claude only ever gets their names. When Claude needs one, ClaudeDo types it itself: the user name and password never reach Claude, Anthropic, a chat or the log. |
 | **1Password** | Linked once, ClaudeDo asks the 1Password CLI for one field at the moment it types it, and keeps nothing. |
 | **Rules&nbsp;of&nbsp;your&nbsp;own** | Standing instructions for Claude, a choice of model and effort, and switches for PowerShell, files, system tools and web search. |
-| **Made&nbsp;to&nbsp;be&nbsp;looked&nbsp;at** | Six colour themes and seven moving ASCII backgrounds, under a title set in a TheDraw font from the DOS art scene. |
+| **Made&nbsp;to&nbsp;be&nbsp;looked&nbsp;at** | Any colour from a colour wheel, dark or light, and seven moving ASCII backgrounds or none, under a title set in a TheDraw font from the DOS art scene. |
 
 <br>
 
