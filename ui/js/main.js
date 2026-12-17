@@ -18,11 +18,11 @@ const $ = (id) => document.getElementById(id);
 const shell = $('shell');
 const field = createField($('field'));
 
-/** The whole window in one theme: every colour, the title and the field behind it.
+/** The whole window in one colour, dark or light: every surface and text, the title and the field behind it.
  *  Kept only in the settings: the page itself remembers nothing. */
-function dress(name) {
-  wear(name);
-  field.setTheme(name);
+function dress({ theme, light }) {
+  wear(theme, light);
+  field.setTheme(theme, light);
 }
 
 /** The typeface the user picked: "dyslexic" (what Claude says in OpenDyslexic), "inter" or "system". */
@@ -93,7 +93,7 @@ const ctx = {
     if (settings.mic_key !== app.settings.mic_key) app.info.micKeyTaken = false;
     app.settings = settings;
     field.setScene(settings.background);
-    dress(settings.theme);
+    dress(settings);
     typeface(settings.font);
     paintStatus();
   },
@@ -254,7 +254,7 @@ try {
   // the window opens without the vault when the vault cannot be read: its own screen says what is wrong
   [app.settings, app.info, app.run, app.vault, app.pins] = await Promise.all([call('get_settings'), call('app_info'), call('get_state'), call('vault_state').catch(() => null), call('list_pins').catch(() => [])]);
   field.setScene(app.settings.background);
-  dress(app.settings.theme);
+  dress(app.settings);
   typeface(app.settings.font);
   paintStatus();
   open('home');

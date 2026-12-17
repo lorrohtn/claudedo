@@ -14,7 +14,9 @@
 //                          (in both the made-up vault password is: correct horse)
 //   ?vault=empty           no logins and no vault password
 //   ?vault=unreadable      the vault file cannot be read
-//   ?theme=gold            the window in another colour (violet, blue, aqua, green, gold, rose)
+//   ?theme=2fa8ff          the window in another colour (rrggbb, or an old name: violet, blue, aqua, green, gold, rose)
+//   ?light=80              how light the window is: 0 dark (the default) to 100 light
+//   ?background=clear      another background
 //   ?voice=none            there is no microphone
 //   ?voice=silent          the microphone hears nothing
 //   ?onepassword=none      the 1Password CLI is not on this PC (the default)
@@ -205,8 +207,9 @@ export function createPreview() {
     model: 'claude-opus-5-5',
     effort: '',
     ahead: true,
-    background: 'sky',
-    theme: new URLSearchParams(window.location.search).get('theme') || 'violet',
+    background: new URLSearchParams(window.location.search).get('background') || 'sky',
+    theme: (new URLSearchParams(window.location.search).get('theme') || 'violet').replace(/^(?=[0-9a-f]{6}$)/, '#'),
+    light: Number(new URLSearchParams(window.location.search).get('light')) || 0,
     font: 'dyslexic',
     tools: { powershell: false, files: false, system: false, web: true },
     watch: true,
@@ -597,8 +600,9 @@ export function createPreview() {
         effort: ['low', 'medium', 'high'].includes(next.effort) ? next.effort : '',
         ahead: next.ahead !== false,
         background: next.background,
-        // one of the six the program knows, or violet
-        theme: ['violet', 'blue', 'aqua', 'green', 'gold', 'rose'].includes(next.theme) ? next.theme : 'violet',
+        // a colour as the program takes it, or violet
+        theme: /^(#[0-9a-f]{6}|violet|blue|aqua|green|gold|rose)$/.test(next.theme) ? next.theme : 'violet',
+        light: Number.isInteger(next.light) && next.light >= 0 && next.light <= 100 ? next.light : 0,
         font: ['dyslexic', 'inter', 'system'].includes(next.font) ? next.font : 'dyslexic',
         tools: { ...settings.tools, ...next.tools },
         watch: next.watch !== false,
