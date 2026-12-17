@@ -1,9 +1,9 @@
 /* The ClaudeDo window. It takes its manners from the Claude app: quiet
    surfaces, round corners, a sans for the window and, for what Claude says,
    the typeface the Claude app calls "Dyslexic friendly". Nearly everything is
-   matte: flat fills and hairline borders. Only the strong buttons are lit a
-   little from above. Every colour comes from the theme (themes.js): one colour
-   in ten tones (--tone-0 to --tone-9), with the surfaces tinted to match. */
+   matte: flat fills and hairline borders. Every colour comes from the one the
+   user picked and from how light the window is (themes.js): ten tones of it
+   (--tone-0 to --tone-9), with the surfaces tinted to match. */
 
 .shell {
   position: relative;
@@ -56,8 +56,8 @@
 .btn:hover { border-color: var(--line-hi); background: var(--panel-hi); }
 .btn--primary, .btn--primary:hover { border-color: transparent; }
 /* the one strong button: its accent lit a little from above, in the tones of the theme */
-.btn--primary { background: linear-gradient(180deg, var(--accent-up), var(--accent) 55%, var(--tone-4)); box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.16); color: var(--on-accent); }
-.btn--primary:hover { background: linear-gradient(180deg, var(--accent-hi), var(--accent-up) 55%, var(--accent)); }
+.btn--primary { background: var(--accent); box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.16); color: var(--on-accent); }
+.btn--primary:hover { background: var(--accent-up); }
 /* a second button beside a line of text */
 .btn--small { height: 26px; padding: 0 10px; font-size: 12px; }
 /* it has been pressed once and asks: really? */
@@ -384,13 +384,13 @@ ol.md__list { list-style: decimal; }
   height: 30px;
   border-radius: 9px;
   /* lit a little from above, as the strong buttons are */
-  background: linear-gradient(180deg, var(--accent-up), var(--accent) 55%, var(--tone-4));
+  background: var(--accent);
   box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.16);
   color: var(--on-accent);
   transition: background-color var(--ease), opacity var(--ease);
 }
 
-.send:hover { background: linear-gradient(180deg, var(--accent-hi), var(--accent-up) 55%, var(--accent)); }
+.send:hover { background: var(--accent-up); }
 .send:disabled, .send:disabled:hover { background: var(--accent); opacity: 0.4; cursor: default; }
 
 /* While Claude works, or after the stop, there is nothing to type. */
@@ -568,6 +568,8 @@ button.login:focus-visible { outline-offset: -2px; }
 /* one of a few */
 .seg { display: flex; gap: 2px; padding: 2px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); }
 .seg button { flex: 1; min-width: 0; height: 28px; border-radius: 7px; color: var(--soft); transition: background-color var(--ease), color var(--ease); }
+/* too many for one row */
+.seg--grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); }
 .seg button:hover { color: var(--text); }
 .seg button[aria-pressed="true"] { background: var(--panel-hi); box-shadow: inset 0 0 0 1px var(--line-hi); color: var(--text); font-weight: 500; }
 .seg button:disabled { cursor: default; }
@@ -578,7 +580,7 @@ button.login:focus-visible { outline-offset: -2px; }
 .switch { display: flex; align-items: center; justify-content: space-between; gap: 16px; width: 100%; padding: 6px 0; text-align: left; }
 .switch__track { position: relative; flex: none; width: 32px; height: 18px; border-radius: 9px; background: var(--line); transition: background-color var(--ease); }
 .switch__track::after { content: ""; position: absolute; top: 2px; left: 2px; width: 14px; height: 14px; border-radius: 50%; background: var(--soft); transition: transform var(--ease), background-color var(--ease); }
-.switch[aria-checked="true"] .switch__track { background: linear-gradient(180deg, var(--accent-up), var(--accent) 60%, var(--tone-4)); }
+.switch[aria-checked="true"] .switch__track { background: var(--accent); }
 .switch[aria-checked="true"] .switch__track::after { background: var(--on-accent); transform: translateX(14px); }
 .switch:disabled { color: var(--soft); cursor: default; }
 /* a switch under the words about the control above it stands a little apart from them */
@@ -607,27 +609,56 @@ button.login:focus-visible { outline-offset: -2px; }
 /* what is selected, in the accent */
 ::selection { background: rgb(var(--accent-rgb) / 0.38); color: var(--text); }
 
-/* ---------- the colours of the window (0.4.11): one block per theme ---------- */
+/* ---------- the colour of the window: a wheel, and a slider from dark to light ---------- */
 
-.swatches { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 8px; }
-.swatch { display: grid; justify-items: center; gap: 6px; min-width: 0; color: var(--dim); font-size: 11px; line-height: 14px; transition: color var(--ease); }
-/* the theme in a sweep of its tones: pale where the light falls, deep in the far corner */
-.swatch__ink {
-  justify-self: stretch;
-  height: 36px;
-  border-radius: 10px;
+/* Red at the top and then clockwise, white in the middle: settings.js reads a
+   place on it the same way. These colours are what can be picked, so they are
+   the only ones that do not come from the theme. */
+.wheel {
+  position: relative;
+  width: 168px;
+  height: 168px;
+  margin: 4px auto 0;
+  border-radius: 50%;
   background:
-    radial-gradient(120% 90% at 22% 12%, var(--swatch-8) 0%, transparent 55%),
-    linear-gradient(150deg, var(--swatch-7) 0%, var(--swatch-5) 40%, var(--swatch-3) 78%, var(--swatch-1) 100%);
-  box-shadow: inset 0 0 0 1px rgb(255 255 255 / 0.1);
-  transition: box-shadow var(--ease), transform var(--ease);
+    radial-gradient(closest-side, #fff, rgb(255 255 255 / 0)),
+    conic-gradient(#f00, #ff0, #0f0, #0ff, #00f, #f0f, #f00);
+  box-shadow: 0 0 0 1px var(--line-hi);
+  cursor: crosshair;
+  touch-action: none;
 }
-.swatch__name { max-width: 100%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.swatch:hover { color: var(--soft); }
-.swatch:hover .swatch__ink { transform: translateY(-1px); }
-.swatch[aria-checked="true"] { color: var(--text); font-weight: 500; }
-.swatch[aria-checked="true"] .swatch__ink { box-shadow: inset 0 0 0 1px rgb(255 255 255 / 0.1), 0 0 0 2px var(--ink), 0 0 0 3.5px var(--text); }
-.swatch:focus-visible { outline: 0; }
-.swatch:focus-visible .swatch__ink { outline: 2px solid var(--accent-hi); outline-offset: 4px; }
-.swatch:disabled { opacity: 0.55; cursor: default; }
-.swatch:disabled:hover .swatch__ink { transform: none; }
+.wheel__dot {
+  position: absolute;
+  width: 20px;
+  height: 20px;
+  margin: -10px 0 0 -10px;
+  border: 3px solid #fff;
+  border-radius: 50%;
+  box-shadow: 0 0 0 1px rgb(0 0 0 / 0.55), 0 1px 4px rgb(0 0 0 / 0.45);
+  pointer-events: none;
+}
+.wheel[aria-disabled="true"] { opacity: 0.55; cursor: default; }
+
+.shine { display: flex; align-items: center; gap: 12px; margin-top: 18px; color: var(--soft); font-size: 12px; }
+.shine__slider {
+  flex: 1;
+  min-width: 0;
+  height: 14px;
+  border-radius: 7px;
+  background: linear-gradient(90deg, #17151c, #55525c 50%, #c9c6cf 50%, #fff);
+  box-shadow: 0 0 0 1px var(--line-hi);
+  -webkit-appearance: none;
+  appearance: none;
+  cursor: pointer;
+}
+.shine__slider::-webkit-slider-thumb {
+  width: 22px;
+  height: 22px;
+  border: 3px solid #fff;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 1px rgb(0 0 0 / 0.55), 0 1px 4px rgb(0 0 0 / 0.45);
+  -webkit-appearance: none;
+  appearance: none;
+}
+.shine__slider:disabled { opacity: 0.55; cursor: default; }
