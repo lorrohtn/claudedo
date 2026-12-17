@@ -1,6 +1,6 @@
 import { h, keyName } from '../dom.js';
 import { spoken, spokenChoices } from '../voice.js';
-import { THEMES, theme } from '../themes.js';
+import { hexOf, toWheel, fromWheel } from '../themes.js';
 
 /** ClaudeDo runs on a Mac: the parts and the words of macOS. */
 const MAC = /Mac/.test(navigator.platform || navigator.userAgent);
@@ -90,7 +90,8 @@ const ABOUT_TALKING = 'The microphone button next to Send, or the microphone key
   + 'Pick the language you talk in. Auto tells it by ear, which takes a little longer.';
 const ABOUT_FONT = 'OpenDyslexic, the typeface the Claude app calls "Dyslexic friendly", is for what Claude says, and the rest of the window is in Inter. Inter and '
   + (MAC ? 'San Francisco, the Mac\'s own,' : 'Segoe UI, the one of Windows,') + ' are for the whole window.';
-const ABOUT_COLOUR = 'The window, the title, the background and the line around the screen while Claude works all take this colour, in ten tones of it.';
+const ABOUT_COLOUR = 'Drag over the wheel to pick a colour; the middle is without colour. The window, the title, the background and the line around the screen while Claude works all take it. '
+  + 'Text is always kept clear enough to read: on a very light or very dark window the colour may be shown a little darker or lighter than you picked it.';
 const ABOUT_AUTO_SEND = 'On: when you end talking with the microphone button, the microphone key or Enter, '
   + 'the message is sent to Claude as soon as your words stand in the box, and Claude starts on it. '
   + 'Off: the text waits in the box, so you can read it and change it before you send it. Either way, Esc while you talk throws it all away.';
@@ -143,6 +144,102 @@ export function settingsView(ctx) {
   const groups = Object.fromEntries(['claude', 'logins', 'stop', 'may', 'rules', 'talking', 'hotkey', 'startup', 'waiting', 'colour', 'background', 'font', 'about']
     .map((name) => [name, h('section.group')]));
   el.append(lock, problem, ...Object.values(groups));
+
+  // ---------------------------------------------------------------- the colour, and how light the window is
+
+  // The wheel and the slider are made once and stay: a new node under the
+  // pointer would end a drag. While one is being moved the whole window goes
+  // along at once; what was picked is saved when it is let go.
+  let look = { theme: hexOf(settings.theme), light: settings.light || 0 };
+  let spot = toWheel(look.theme);   // kept apart from the colour: in the middle of the wheel a colour has no hue
+  let moving = false;               // picked but not saved yet
+  let later = 0;
+
+  const dot = h('span.wheel__dot', { 'aria-hidden': 'true' });
+  const wheel = h('div.wheel', { role: 'slider', tabindex: '0', 'aria-label': 'Colour', 'aria-valuemin': '0', 'aria-valuemax': '359', 'data-key': 'wheel' }, dot);
+  const slider = h('input.shine__slider', { type: 'range', min: '0', max: '100', step: '1', 'aria-label': 'Dark or light', 'data-key': 'light' });
+
+  function showLook() {
+    const turn = (spot.hue * Math.PI) / 180;
+    // red at the top, then clockwise, as the wheel is painted in app.css
+    dot.style.left = `${50 + 50 * spot.strength * Math.sin(turn)}%`;
+    dot.style.top = `${50 - 50 * spot.strength * Math.cos(turn)}%`;
+    dot.style.backgroundColor = fromWheel(spot);
+    wheel.setAttribute('aria-valuenow', String(Math.round(spot.hue) % 360));
+    wheel.setAttribute('aria-valuetext', `${Math.round(spot.hue) % 360} degrees, ${Math.round(spot.strength * 100)}% strong`);
+    wheel.setAttribute('aria-disabled', String(busy));
+    slider.disabled = busy;
+    if (Number(slider.value) !== look.light) slider.value = String(look.light);
+  }
+
+  function tryLook() {
+    moving = true;
+    ctx.dress(look);
+    showLook();
+  }
+
+  function keepLook() {
+    clearTimeout(later);
+    if (!moving) return;
+    moving = false;
+    if (look.theme !== hexOf(settings.theme) || look.light !== settings.light) save({ ...look });
+  }
+
+  function pick(next) {
+    spot = next;
+    look = { ...look, theme: fromWheel(spot) };
+    tryLook();
+  }
+
+  function pickAt(event) {
+    const box = wheel.getBoundingClientRect();
+    const x = (event.clientX - box.left) / (box.width / 2) - 1;
+    const y = (event.clientY - box.top) / (box.height / 2) - 1;
+    pick({ hue: ((Math.atan2(x, -y) * 180) / Math.PI + 360) % 360, strength: Math.min(1, Math.hypot(x, y)) });
+  }
+
+  wheel.addEventListener('pointerdown', (event) => {
+    if (busy || event.button !== 0) return;
+    wheel.setPointerCapture(event.pointerId);
+    pickAt(event);
+  });
+  wheel.addEventListener('pointermove', (event) => {
+    if (!busy && wheel.hasPointerCapture(event.pointerId)) pickAt(event);
+  });
+  wheel.addEventListener('lostpointercapture', keepLook);
+  wheel.addEventListener('keydown', (event) => {
+    const [turn, out] = { ArrowLeft: [-5, 0], ArrowRight: [5, 0], ArrowUp: [0, 0.05], ArrowDown: [0, -0.05] }[event.key] || [];
+    if (turn === undefined || busy) return;
+    event.preventDefault();
+    pick({ hue: (spot.hue + turn + 360) % 360, strength: Math.min(1, Math.max(0, spot.strength + out)) });
+    // one save for a run of key presses
+    clearTimeout(later);
+    later = setTimeout(keepLook, 400);
+  });
+  slider.addEventListener('input', () => {
+    look = { ...look, light: Number(slider.value) };
+    tryLook();
+  });
+  slider.addEventListener('change', keepLook);
+
+  groups.colour.append(heading('Colour'), wheel,
+    h('div.shine', null, h('span', { 'aria-hidden': 'true' }, 'Dark'), slider, h('span', { 'aria-hidden': 'true' }, 'Light')),
+    h('p.hint', null, ABOUT_COLOUR));
+
+  /** As the settings have it now, unless something newer is being picked. */
+  function paintColour() {
+    if (moving && !busy) {
+      ctx.dress(look);
+    } else {
+      // Claude began to work in the middle of a pick: what was not saved is let go
+      if (moving) ctx.dress(settings);
+      moving = false;
+      const colour = hexOf(settings.theme);
+      if (colour !== fromWheel(spot)) spot = toWheel(colour);
+      look = { theme: colour, light: settings.light || 0 };
+    }
+    showLook();
+  }
 
   /** Give a group its content again, and the keyboard back to the control that had it. */
   function fill(group, name, ...kids) {
@@ -438,7 +535,7 @@ export function settingsView(ctx) {
       kept = false;
       problem.textContent = String(err);
       ctx.field.setScene(settings.background);
-      ctx.dress(settings.theme);
+      ctx.dress(settings);
       ctx.typeface(settings.font);
     }
     paintRest();
@@ -535,8 +632,8 @@ export function settingsView(ctx) {
     ];
   }
 
-  function choice(name, options, value, pick) {
-    return h('div.seg', { role: 'group', 'aria-label': name }, options.map(([id, label]) => h('button', {
+  function choice(name, options, value, pick, kind = 'div.seg') {
+    return h(kind, { role: 'group', 'aria-label': name }, options.map(([id, label]) => h('button', {
       type: 'button',
       disabled: busy,
       'aria-pressed': String(id === value),
@@ -593,35 +690,13 @@ export function settingsView(ctx) {
         onclick: () => save({ watch: !watch }),
       }, 'End a wait when the screen is ready', h('span.switch__track', { 'aria-hidden': 'true' })),
       h('p.hint', null, ABOUT_WATCH));
-    // One block per theme: a click dresses the whole window in it at once (0.4.11)
-    const wearing = theme(settings.theme);
-    const swatch = ([id, look]) => {
-      const block = h('button.swatch', {
-        type: 'button',
-        role: 'radio',
-        disabled: busy,
-        title: look.name,
-        'aria-label': look.name,
-        'aria-checked': String(look === wearing),
-        'data-key': `theme:${id}`,
-        onclick: () => {
-          if (look === wearing) return;
-          ctx.dress(id);
-          save({ theme: id });
-        },
-      }, h('span.swatch__ink', { 'aria-hidden': 'true' }), h('span.swatch__name', null, look.name));
-      // the window's own rules allow no style written in the page, only one set from here
-      look.tones.forEach((hex, step) => block.style.setProperty(`--swatch-${step}`, hex));
-      return block;
-    };
-    fill(groups.colour, 'Colour',
-      h('div.swatches', { role: 'radiogroup', 'aria-label': 'Colour' }, Object.entries(THEMES).map(swatch)),
-      h('p.hint', null, ABOUT_COLOUR));
+    paintColour();
     fill(groups.background, 'Background',
       choice('Background', ctx.field.scenes.map((name) => [name, capital(name)]), settings.background, (background) => {
         ctx.field.setScene(background);
         save({ background });
-      }));
+      }, 'div.seg.seg--grid'),
+      h('p.hint', null, 'Clear is a plain window, with nothing moving behind it.'));
     fill(groups.font, 'Font',
       choice('Font', [['dyslexic', 'OpenDyslexic'], ['inter', 'Inter'], ['system', MAC ? 'San Francisco' : 'Segoe UI']], settings.font || 'dyslexic', (font) => {
         ctx.typeface(font);
