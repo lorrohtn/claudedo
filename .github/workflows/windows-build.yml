@@ -1,0 +1,104 @@
+# Builds the Windows installer of ClaudeDo, with the steps of README.md (Build).
+# The installer is kept with the run as an artifact; nothing is published.
+name: Windows build
+
+on:
+  push:
+    branches: [windows-build]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  installer:
+    # Visual Studio 2022, as README.md asks for
+    runs-on: windows-2022
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      MODEL_SHA256: 1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b
+    steps:
+      - name: Keep line ends as they are in the repository
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Engine packages
+        working-directory: engine
+        run: npm ci --no-audit --no-fund
+
+      - name: Speech model from the cache
+        uses: actions/cache@v6
+        with:
+          path: src-tauri/voice/ggml-small.bin
+          key: ggml-small-${{ env.MODEL_SHA256 }}
+
+      - name: Speech model
+        run: |
+          $model = 'src-tauri/voice/ggml-small.bin'
+          if (-not (Test-Path $model)) {
+            New-Item -ItemType Directory -Force (Split-Path $model) | Out-Null
+            curl.exe --fail --location --retry 3 --output $model https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin
+            if ($LASTEXITCODE -ne 0) { throw 'The speech model could not be downloaded.' }
+          }
+          $hash = (Get-FileHash $model -Algorithm SHA256).Hash
+          if ($hash -ne $env:MODEL_SHA256) { throw "The speech model is not the expected file: $hash" }
+
+      - name: Compiler flags
+        # No folder names of the build machine in the program. And a function
+        # that only calls itself is an error: it compiles, and then crashes.
+        run: |
+          $flags = @(
+            "--remap-path-prefix=$env:USERPROFILE\.cargo=cargo"
+            "--remap-path-prefix=$env:USERPROFILE\.rustup=rustup"
+            "--remap-path-prefix=$env:GITHUB_WORKSPACE=claudedo"
+            '-Dunconditional_recursion'
+          ) -join ' '
+          "RUSTFLAGS=$flags" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Tests
+        run: |
+          cargo test --locked --manifest-path src-tauri/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node tools/md-test.mjs ui/js/markdown.js
+
+      - name: Tauri CLI
+        run: cargo install tauri-cli --version "^2" --locked
+
+      - name: Installer script
+        run: node tools/nsis-template.mjs
+
+      - name: Installer
+        working-directory: src-tauri
+        run: cargo tauri build
+
+      - name: Checksum
+        working-directory: src-tauri/target/release/bundle/nsis
+        run: |
+          $setup = @(Get-ChildItem -Filter *-setup.exe)
+          if ($setup.Count -ne 1) { throw "Expected one installer, found $($setup.Count)." }
+          $hash = (Get-FileHash $setup[0] -Algorithm SHA256).Hash.ToLower()
+          "$hash  $($setup[0].Name)" | Out-File SHA256SUMS.txt -Encoding ascii
+          Get-Content SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ClaudeDo-windows-x64
+          path: |
+            src-tauri/target/release/bundle/nsis/*-setup.exe
+            src-tauri/target/release/bundle/nsis/SHA256SUMS.txt
+          if-no-files-found: error
+          compression-level: 0
