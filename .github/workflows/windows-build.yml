@@ -76,10 +76,12 @@ jobs:
           node tools/md-test.mjs ui/js/markdown.js
 
       - name: Tauri CLI
-        run: cargo install tauri-cli --version "^2" --locked
+        # The version src-tauri/installer was made from. 2.13 carries another
+        # installer script, which tools/nsis-template.mjs does not know.
+        run: cargo install tauri-cli --version "=2.12.2" --locked
 
       - name: Installer script
-        run: node tools/nsis-template.mjs
+        run: node tools/nsis-template.mjs --check
 
       - name: Installer
         working-directory: src-tauri
