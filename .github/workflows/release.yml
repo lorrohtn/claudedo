@@ -1,9 +1,8 @@
 name: Release
 
-# One release with both downloads: the Windows installer and the Mac disk
-# image, taken as they are from the releases they were first published in and
-# held to the SHA-256 written down here. The files are put there once; the words
-# and the names shown for the files are brought up to date on every run.
+# There are two releases: one for Windows and one for macOS. This keeps the
+# words of the Windows one, says for every file which computer it is for, and
+# keeps what came before out of sight (as a draft: nothing is deleted).
 on:
   push:
     branches: [main]
@@ -16,50 +15,45 @@ permissions:
 jobs:
   release:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 15
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
-      TAG: v0.4.11-windows-macos
+      WINDOWS: v0.4.11-windows.2
+      MAC: v0.4.11-macos
     steps:
-      - name: Publish
+      - name: Two releases
         run: |
           cat > notes.md <<'NOTES'
           ```text
           ░▒▓█  C L A U D E D O   0 . 4 . 1 1  █▓▒░
           ```
 
-          Hand Claude the keyboard and mouse of your computer, one task at a time. Press <kbd>Home</kbd>, type or say what you want done, and press <kbd>Esc</kbd> at any moment to take the keys back.
+          Hand Claude the keyboard and mouse of your PC, one task at a time. Press <kbd>Home</kbd>, type or say what you want done, and press <kbd>Esc</kbd> at any moment to take the keys back.
 
-          ## 🪟 [Download for Windows](https://github.com/lorrohtn/claudedo/releases/download/v0.4.11-windows-macos/ClaudeDo_0.4.11_x64-setup.exe)
+          ## 🪟 [Download for Windows](https://github.com/lorrohtn/claudedo/releases/download/v0.4.11-windows.2/ClaudeDo_0.4.11_x64-setup.exe)
 
-          Windows 10 or 11, 64-bit. The file ends in **`.exe`**.
-
-          ## 🍎 [Download for Mac](https://github.com/lorrohtn/claudedo/releases/download/v0.4.11-windows-macos/ClaudeDo_0.4.11_aarch64.dmg)
-
-          A Mac with Apple Silicon (M1 or newer), macOS 13.5 or newer. The file ends in **`.dmg`**.
+          Windows 10 or 11, 64-bit. On a Mac? Take [ClaudeDo for macOS](https://github.com/lorrohtn/claudedo/releases/tag/v0.4.11-macos).
 
           > [!IMPORTANT]
           > ClaudeDo is unofficial and not affiliated with Anthropic. It lets an AI model act on your computer, and screenshots of your screen go to Anthropic while it works. Read [Safety](https://github.com/lorrohtn/claudedo#safety) first, and on a managed computer ask your IT or security team before you install it.
 
           > [!NOTE]
-          > The Windows version passed its automatic tests, and was not yet tried on a real PC when this was published.
+          > This version passed its automatic tests, and was not yet tried on a real PC when this was published.
 
           ### New since the original ClaudeDo 0.4.11
 
           This is a fork of [mypetcheetah/claudedo](https://github.com/mypetcheetah/claudedo).
 
-          | | Windows | Mac |
-          |:--|:-:|:-:|
-          | **Pinned tasks**: start a task you give often with one click, or with `/its-name` | ✓ | ✓ |
-          | **A bin beside every chat**, which asks once before it deletes | ✓ | ✓ |
-          | **Font**: OpenDyslexic, Inter or the system's own | ✓ | ✓ |
-          | **Hotkey recorder** that says which keys it heard, and keeps listening | ✓ | ✓ |
-          | **Any colour**, from a colour wheel | ✓ | not yet |
-          | **Dark or light**, with a slider | ✓ | not yet |
-          | **Clear background**, with nothing moving behind the window | ✓ | not yet |
+          - **Any colour**, from a colour wheel
+          - **Dark or light**, with a slider
+          - **Clear background**, with nothing moving behind the window
+          - **Pinned tasks**: start a task you give often with one click, or with `/its-name`
+          - **A bin beside every chat**, which asks once before it deletes
+          - **Font**: OpenDyslexic, Inter or Segoe UI
+          - **Hotkey recorder** that says which keys it heard, and keeps listening
 
-          ### Install on Windows
+          ### Install
 
           1. Install what ClaudeDo needs next to it:
              - [Node.js](https://nodejs.org) 18.14 or newer
@@ -71,52 +65,26 @@ jobs:
           3. Quit ClaudeDo from its tray icon, if it runs, and run the installer. It installs for the current user only, in `%LOCALAPPDATA%\ClaudeDo`, and asks for no administrator rights. The installer is not signed, so Windows SmartScreen may warn about it.
           4. Open ClaudeDo with <kbd>Home</kbd>, then sign in under Settings with an account that can use Claude Code.
 
-          ### Install on a Mac
+          | | |
+          |:--|:--|
+          | **File** | `ClaudeDo_0.4.11_x64-setup.exe` |
+          | **Size** | 563,844,526 bytes |
+          | **SHA-256** | `a8b6f2200514aa0193b475c2f96705f91c995d280b6b8f1799a262811aa96e66` |
 
-          1. Download `ClaudeDo_0.4.11_aarch64.dmg` below, open it and drag ClaudeDo to Applications. Nothing else has to be installed.
-          2. The app is not signed with an Apple Developer ID, so macOS blocks it the first time: open System Settings, Privacy & Security, scroll down and click **Open Anyway**.
-          3. Allow ClaudeDo to see the screen and to control the Mac, as the [macOS release](https://github.com/lorrohtn/claudedo/releases/tag/v0.4.11-macos) explains for each version of macOS, then quit ClaudeDo from its menu bar icon and open it again.
-          4. Open the window with <kbd>fn</kbd>+<kbd>←</kbd> (Home), then sign in under Settings.
-
-          ### The files
-
-          | For | File | Size | Built from | SHA-256 |
-          |:--|:--|:--|:--|:--|
-          | **Windows** | `ClaudeDo_0.4.11_x64-setup.exe` | 563,844,526 bytes | `bf83b1b` | `a8b6f2200514aa0193b475c2f96705f91c995d280b6b8f1799a262811aa96e66` |
-          | **Mac** | `ClaudeDo_0.4.11_aarch64.dmg` | 682,479,621 bytes | `45c0082` | `de955057b7d5f86886634d0d4a4b25693ca30ef9b3f3e02550a71c81ec9c6a8a` |
-
-          On Windows your settings, chats, vault and log are kept in `%APPDATA%\com.claudedo.app`. To remove ClaudeDo, use Apps in the Windows settings.
+          Your settings, chats, vault and log are kept in `%APPDATA%\com.claudedo.app`. To remove ClaudeDo, use Apps in the Windows settings.
           NOTES
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release edit "$TAG" --title "ClaudeDo 0.4.11 for macOS and Windows" --notes-file notes.md
-          else
-            mkdir dist
-            gh release download v0.4.11-windows.2 --pattern '*-setup.exe' --dir dist
-            gh release download v0.4.11-macos --pattern '*.dmg' --dir dist
-            cat > dist/SHA256SUMS.txt <<'SUMS'
-          a8b6f2200514aa0193b475c2f96705f91c995d280b6b8f1799a262811aa96e66  ClaudeDo_0.4.11_x64-setup.exe
-          de955057b7d5f86886634d0d4a4b25693ca30ef9b3f3e02550a71c81ec9c6a8a  ClaudeDo_0.4.11_aarch64.dmg
-          SUMS
-            (cd dist && sha256sum --check --strict SHA256SUMS.txt)
-            gh release create "$TAG" dist/*-setup.exe dist/*.dmg dist/SHA256SUMS.txt \
-              --target "$GITHUB_SHA" --latest \
-              --title "ClaudeDo 0.4.11 for macOS and Windows" --notes-file notes.md
-          fi
-          # the two earlier Windows builds: called what they are
-          older() {
-            if gh release view "$1" --json body --jq .body > older.md 2>/dev/null; then
-              sed -i 's/^Test build of ClaudeDo/An earlier build of ClaudeDo/' older.md
-              gh release edit "$1" --title "$2" --notes-file older.md
-            fi
-          }
-          older v0.4.11-windows "ClaudeDo 0.4.11 for Windows (earlier build 1)"
-          older v0.4.11-windows.2 "ClaudeDo 0.4.11 for Windows (earlier build 2)"
+          gh release edit "$WINDOWS" --title "ClaudeDo 0.4.11 for Windows" --notes-file notes.md --prerelease=false --latest
           # what the list of files says: the file names themselves stay as they are
-          gh api "repos/$GH_REPO/releases/tags/$TAG" --jq '.assets[] | "\(.id) \(.name)"' | while read -r id name; do
-            case "$name" in
-              *.exe) label="WINDOWS - $name" ;;
-              *.dmg) label="MAC - $name" ;;
-              *) label="Checksums - $name" ;;
-            esac
-            gh api --method PATCH "repos/$GH_REPO/releases/assets/$id" -f label="$label" --jq .label
+          for tag in "$WINDOWS" "$MAC"; do
+            gh api "repos/$GH_REPO/releases/tags/$tag" --jq '.assets[] | "\(.id) \(.name)"' | while read -r id name; do
+              case "$name" in
+                *.exe) label="WINDOWS - $name" ;;
+                *.dmg) label="MAC - $name" ;;
+                *) label="Checksums - $name" ;;
+              esac
+              gh api --method PATCH "repos/$GH_REPO/releases/assets/$id" -f label="$label" --jq .label
+            done
+          done
+          for tag in v0.4.11-windows-macos v0.4.11-windows; do
+            if gh release view "$tag" >/dev/null 2>&1; then gh release edit "$tag" --draft; fi
           done
