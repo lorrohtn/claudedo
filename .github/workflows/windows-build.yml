@@ -141,7 +141,7 @@ jobs:
             exit 0
           fi
           cat > notes.md <<'NOTES'
-          Test build of ClaudeDo for Windows 10 and 11 (64-bit), with what was added in the macOS version. It passed its automatic tests, and was not yet tried on a real PC when this was published.
+          ClaudeDo for Windows 10 and 11 (64-bit), with what was added in the macOS version. It passed its automatic tests, and was not yet tried on a real PC when this was published.
 
           Unofficial, and not affiliated with Anthropic. Screenshots of your screen go to Anthropic while Claude works: read the Safety section of the README first.
 
@@ -165,4 +165,4 @@ jobs:
           NOTES
           gh release create "$TAG" dist/*-setup.exe dist/SHA256SUMS.txt \
             --target "$GITHUB_SHA" --prerelease \
-            --title "ClaudeDo 0.4.11 for Windows (test 2)" --notes-file notes.md
+            --title "ClaudeDo 0.4.11 for Windows" --notes-file notes.md

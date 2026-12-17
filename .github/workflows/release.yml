@@ -88,7 +88,7 @@ jobs:
           On Windows your settings, chats, vault and log are kept in `%APPDATA%\com.claudedo.app`. To remove ClaudeDo, use Apps in the Windows settings.
           NOTES
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release edit "$TAG" --title "ClaudeDo 0.4.11" --notes-file notes.md
+            gh release edit "$TAG" --title "ClaudeDo 0.4.11 for macOS and Windows" --notes-file notes.md
           else
             mkdir dist
             gh release download v0.4.11-windows.2 --pattern '*-setup.exe' --dir dist
@@ -100,8 +100,17 @@ jobs:
             (cd dist && sha256sum --check --strict SHA256SUMS.txt)
             gh release create "$TAG" dist/*-setup.exe dist/*.dmg dist/SHA256SUMS.txt \
               --target "$GITHUB_SHA" --latest \
-              --title "ClaudeDo 0.4.11" --notes-file notes.md
+              --title "ClaudeDo 0.4.11 for macOS and Windows" --notes-file notes.md
           fi
+          # the two earlier Windows builds: called what they are
+          older() {
+            if gh release view "$1" --json body --jq .body > older.md 2>/dev/null; then
+              sed -i 's/^Test build of ClaudeDo/An earlier build of ClaudeDo/' older.md
+              gh release edit "$1" --title "$2" --notes-file older.md
+            fi
+          }
+          older v0.4.11-windows "ClaudeDo 0.4.11 for Windows (earlier build 1)"
+          older v0.4.11-windows.2 "ClaudeDo 0.4.11 for Windows (earlier build 2)"
           # what the list of files says: the file names themselves stay as they are
           gh api "repos/$GH_REPO/releases/tags/$TAG" --jq '.assets[] | "\(.id) \(.name)"' | while read -r id name; do
             case "$name" in
