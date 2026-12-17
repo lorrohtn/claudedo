@@ -111,7 +111,7 @@ trait Quiet {
 impl Quiet for Command {
     #[cfg(windows)]
     fn quiet(&mut self) -> &mut Self {
-        self.quiet()
+        self.creation_flags(CREATE_NO_WINDOW)
     }
     #[cfg(not(windows))]
     fn quiet(&mut self) -> &mut Self {
