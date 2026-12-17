@@ -75,6 +75,8 @@ jobs:
           cargo test --locked --manifest-path src-tauri/Cargo.toml
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node tools/md-test.mjs ui/js/markdown.js
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node tools/theme-test.mjs
 
       - name: Tauri CLI
         # The version src-tauri/installer was made from. 2.13 carries another
@@ -117,7 +119,7 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
-      TAG: v0.4.11-windows
+      TAG: v0.4.11-windows.2
     steps:
       - uses: actions/download-artifact@v8
         with:
@@ -145,6 +147,9 @@ jobs:
 
           ## New since ClaudeDo 0.4.11
 
+          - **Any colour**: a colour wheel in the place of the six fixed colours
+          - **Dark or light**: a slider, with text that stays clear enough to read
+          - **Clear background**: a plain window, with nothing moving behind it
           - **Pinned tasks**: start a task you give often with one click, or with `/its-name`
           - **A bin beside every chat** in the list, which asks once before it deletes
           - **Font**: OpenDyslexic, Inter or Segoe UI, under Settings
@@ -160,4 +165,4 @@ jobs:
           NOTES
           gh release create "$TAG" dist/*-setup.exe dist/SHA256SUMS.txt \
             --target "$GITHUB_SHA" --prerelease \
-            --title "ClaudeDo 0.4.11 for Windows (test)" --notes-file notes.md
+            --title "ClaudeDo 0.4.11 for Windows (test 2)" --notes-file notes.md
