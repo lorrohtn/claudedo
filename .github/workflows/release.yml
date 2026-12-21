@@ -19,19 +19,19 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
-      WINDOWS: v0.4.12-windows
+      WINDOWS: v0.4.13-windows
       MAC: v0.4.13-macos
     steps:
       - name: Two releases
         run: |
           cat > notes.md <<'NOTES'
           ```text
-          ░▒▓█  C L A U D E D O   0 . 4 . 1 2  █▓▒░
+          ░▒▓█  C L A U D E D O   0 . 4 . 1 3  █▓▒░
           ```
 
           Hand Claude the keyboard and mouse of your PC, one task at a time. Press <kbd>Home</kbd>, type or say what you want done, and press <kbd>Esc</kbd> at any moment to take the keys back.
 
-          ## 🪟 [Download for Windows](https://github.com/lorrohtn/claudedo/releases/download/v0.4.12-windows/ClaudeDo_0.4.12_x64-setup.exe)
+          ## 🪟 [Download for Windows](https://github.com/lorrohtn/claudedo/releases/download/v0.4.13-windows/ClaudeDo_0.4.13_x64-setup.exe)
 
           Windows 10 or 11, 64-bit. On a Mac? Take [ClaudeDo for macOS](https://github.com/lorrohtn/claudedo/releases/tag/v0.4.13-macos).
 
@@ -40,6 +40,10 @@ jobs:
 
           > [!NOTE]
           > This version passed its automatic tests, and was not yet tried on a real PC when this was published.
+
+          ### New in 0.4.13
+
+          - **Long chats open at once**: a chat with thousands of steps could take many seconds to open
 
           ### New in 0.4.12
 
@@ -64,22 +68,22 @@ jobs:
           1. Install what ClaudeDo needs next to it:
              - [Node.js](https://nodejs.org) 18.14 or newer
              - Windows-MCP, as a [uv](https://docs.astral.sh/uv/) tool: `uv tool install windows-mcp`
-          2. Download `ClaudeDo_0.4.12_x64-setup.exe` below and check it against `SHA256SUMS.txt`:
+          2. Download `ClaudeDo_0.4.13_x64-setup.exe` below and check it against `SHA256SUMS.txt`:
              ```powershell
-             Get-FileHash .\ClaudeDo_0.4.12_x64-setup.exe -Algorithm SHA256
+             Get-FileHash .\ClaudeDo_0.4.13_x64-setup.exe -Algorithm SHA256
              ```
           3. Quit ClaudeDo from its tray icon, if it runs, and run the installer. It installs for the current user only, in `%LOCALAPPDATA%\ClaudeDo`, and asks for no administrator rights. The installer is not signed, so Windows SmartScreen may warn about it.
           4. Open ClaudeDo with <kbd>Home</kbd>, then sign in under Settings with an account that can use Claude Code.
 
           | | |
           |:--|:--|
-          | **File** | `ClaudeDo_0.4.12_x64-setup.exe` |
-          | **Size** | 567,019,946 bytes |
-          | **SHA-256** | `7f13aaee41daf413181977dae3edef8e00abf12c163d706cc0ab83ec61779f9b` |
+          | **File** | `ClaudeDo_0.4.13_x64-setup.exe` |
+          | **Size** | 566,958,020 bytes |
+          | **SHA-256** | `49f81b778a9327a7e068b2a6714739696c8587d73117f7ab98b920a591151a42` |
 
           Your settings, chats, vault and log are kept in `%APPDATA%\com.claudedo.app`. To remove ClaudeDo, use Apps in the Windows settings.
           NOTES
-          gh release edit "$WINDOWS" --title "ClaudeDo 0.4.12 for Windows" --notes-file notes.md --prerelease=false --latest
+          gh release edit "$WINDOWS" --title "ClaudeDo 0.4.13 for Windows" --notes-file notes.md --prerelease=false --latest
           # what the list of files says: the file names themselves stay as they are
           for tag in "$WINDOWS" "$MAC"; do
             gh api "repos/$GH_REPO/releases/tags/$tag" --jq '.assets[] | "\(.id) \(.name)"' | while read -r id name; do
