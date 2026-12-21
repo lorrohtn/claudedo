@@ -336,7 +336,7 @@ impl Default for Settings {
         Self {
             hotkey: "Home".into(),
             mic_key: "End".into(),
-            model: "claude-opus-5-5".into(),
+            model: "claude-opus-5-6".into(),
             effort: String::new(),
             ahead: true,
             background: "sky".into(),
@@ -904,7 +904,7 @@ mod tests {
     fn unknown_settings_fall_back() {
         let odd = Settings { background: "lava".into(), model: "../x".into(), hotkey: " Ctrl+K ".into(), ..Settings::default() }.cleaned();
         assert_eq!(odd.background, "sky");
-        assert_eq!(odd.model, "claude-opus-5-5");
+        assert_eq!(odd.model, "claude-opus-5-6");
         assert_eq!(odd.hotkey, "Ctrl+K");
         let fine = Settings { background: "tide".into(), model: "claude-sonnet-5-5".into(), ..Settings::default() }.cleaned();
         assert_eq!(fine.background, "tide");
@@ -1178,7 +1178,7 @@ mod tests {
     fn the_settings_in_a_line() {
         assert_eq!(
             Settings::default().in_a_line(),
-            format!("shortcut Home, microphone key End, model claude-opus-5-5, thinking as the model does, claude's side started ahead on, background sky, colour violet at lightness 0, tools powershell=false files=false system=false web=true, talking in {SYSTEM_LANGUAGE}, sent after talking off, waits end when the screen is ready on, own rules none")
+            format!("shortcut Home, microphone key End, model claude-opus-5-6, thinking as the model does, claude's side started ahead on, background sky, colour violet at lightness 0, tools powershell=false files=false system=false web=true, talking in {SYSTEM_LANGUAGE}, sent after talking off, waits end when the screen is ready on, own rules none")
         );
         assert!(Settings { voice: "nl".into(), ..Settings::default() }.in_a_line().contains("web=true, talking in nl, sent after talking off, waits end"));
         assert!(Settings { auto_send: true, ..Settings::default() }.in_a_line().contains(", sent after talking on, "));

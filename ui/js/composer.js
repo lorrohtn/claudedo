@@ -82,7 +82,8 @@ export function composer(ctx, { placeholder, send }) {
 
   /** One of a few, as the settings show it. */
   function choice(name, options, value, pick) {
-    return h('div.seg', { role: 'group', 'aria-label': name }, options.map(([id, label]) => h('button', {
+    // more than four go in rows, or their names would not fit
+    return h(options.length > 4 ? 'div.seg.seg--grid' : 'div.seg', { role: 'group', 'aria-label': name }, options.map(([id, label]) => h('button', {
       type: 'button',
       disabled: saving,
       'aria-pressed': String(id === value),

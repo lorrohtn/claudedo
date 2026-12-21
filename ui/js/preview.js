@@ -204,7 +204,7 @@ export function createPreview() {
   const settings = {
     hotkey: 'Home',
     mic_key: 'End',
-    model: 'claude-opus-5-5',
+    model: 'claude-opus-5-6',
     effort: '',
     ahead: true,
     background: new URLSearchParams(window.location.search).get('background') || 'sky',
@@ -814,7 +814,7 @@ export function createPreview() {
     quit_app() {},
 
     app_info: () => ({
-      version: '0.4.11',
+      version: '0.4.12',
       dataDir: 'C:\\Users\\you\\AppData\\Roaming\\com.claudedo.app',
       hotkeyTaken: false,
       micKeyTaken: false,

@@ -373,6 +373,7 @@ ol.md__list { list-style: decimal; }
 
 .picker { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 6px 12px; margin: 2px 4px 2px 0; padding-top: 10px; border-top: 1px solid var(--line); }
 .picker[hidden] { display: none; }
+.picker .seg--grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .picker__name { color: var(--dim); font-size: 12px; }
 .picker .hint { grid-column: 1 / -1; margin-top: 0; }
 

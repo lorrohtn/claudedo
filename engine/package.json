@@ -1,6 +1,6 @@
 {
   "name": "claudedo-engine",
-  "version": "0.4.11",
+  "version": "0.4.12",
   "private": true,
   "type": "module",
   "description": "ClaudeDo's link to Claude: one helper process per task, started and ended by ClaudeDo",
@@ -9,7 +9,7 @@
     "node": ">=18.14.0"
   },
   "dependencies": {
-    "@anthropic-ai/claude-agent-sdk": "0.3.337",
+    "@anthropic-ai/claude-agent-sdk": "0.3.354",
     "zod": "^4.0.0"
   }
 }
