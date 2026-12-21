@@ -814,7 +814,7 @@ export function createPreview() {
     quit_app() {},
 
     app_info: () => ({
-      version: '0.4.12',
+      version: '0.4.13',
       dataDir: 'C:\\Users\\you\\AppData\\Roaming\\com.claudedo.app',
       hotkeyTaken: false,
       micKeyTaken: false,

@@ -20,7 +20,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
       WINDOWS: v0.4.11-windows.2
-      MAC: v0.4.12-macos
+      MAC: v0.4.13-macos
     steps:
       - name: Two releases
         run: |
@@ -33,7 +33,7 @@ jobs:
 
           ## 🪟 [Download for Windows](https://github.com/lorrohtn/claudedo/releases/download/v0.4.11-windows.2/ClaudeDo_0.4.11_x64-setup.exe)
 
-          Windows 10 or 11, 64-bit. On a Mac? Take [ClaudeDo for macOS](https://github.com/lorrohtn/claudedo/releases/tag/v0.4.12-macos).
+          Windows 10 or 11, 64-bit. On a Mac? Take [ClaudeDo for macOS](https://github.com/lorrohtn/claudedo/releases/tag/v0.4.13-macos).
 
           > [!IMPORTANT]
           > ClaudeDo is unofficial and not affiliated with Anthropic. It lets an AI model act on your computer, and screenshots of your screen go to Anthropic while it works. Read [Safety](https://github.com/lorrohtn/claudedo#safety) first, and on a managed computer ask your IT or security team before you install it.
@@ -85,6 +85,6 @@ jobs:
               gh api --method PATCH "repos/$GH_REPO/releases/assets/$id" -f label="$label" --jq .label
             done
           done
-          for tag in v0.4.11-windows-macos v0.4.11-windows v0.4.11-macos; do
+          for tag in v0.4.11-windows-macos v0.4.11-windows v0.4.11-macos v0.4.12-macos; do
             if gh release view "$tag" >/dev/null 2>&1; then gh release edit "$tag" --draft; fi
           done

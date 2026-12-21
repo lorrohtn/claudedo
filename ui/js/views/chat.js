@@ -39,12 +39,13 @@ export function chatView(ctx, { id = null, title = '', first = '' } = {}) {
   let follow = true;
   let hand = 0;         // when the reader last moved the chat by hand
   let away = false;     // the window is off the screen, as the program says
+  let filling = false;  // an earlier chat is being put on screen: to its end once, when all of it stands
   let behind = false;   // the chat got lines while the window was away
   let working = ctx.run.state === 'running';  // Claude is at work, as the last word on it said
 
   const atEnd = () => log.scrollHeight - log.scrollTop - log.clientHeight < NEAR;
   const toEnd = () => { log.scrollTop = log.scrollHeight; };
-  const keep = () => { if (follow) toEnd(); };
+  const keep = () => { if (follow && !filling) toEnd(); };
   /** To the end now, and again once the page is laid out and drawn: a window that comes back gets its sizes a moment later. */
   function settle() {
     keep();
@@ -170,7 +171,14 @@ export function chatView(ctx, { id = null, title = '', first = '' } = {}) {
       const chat = await ctx.call('load_chat', { id: chatId });
       ctx.setTitle(chat.title);
       named = chat.title;
-      for (const item of chat.items) add(item, false);
+      // Going to the end has the whole chat laid out. Done for every line, a
+      // chat of thousands of steps took many seconds to open (up to 0.4.12).
+      filling = true;
+      try {
+        for (const item of chat.items) add(item, false);
+      } finally {
+        filling = false;
+      }
       // a chat opens at its newest line
       follow = true;
       settle();

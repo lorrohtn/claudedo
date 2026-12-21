@@ -1,6 +1,6 @@
 {
   "name": "claudedo-engine",
-  "version": "0.4.12",
+  "version": "0.4.13",
   "private": true,
   "type": "module",
   "description": "ClaudeDo's link to Claude: one helper process per task, started and ended by ClaudeDo",
