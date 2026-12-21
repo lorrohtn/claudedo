@@ -19,19 +19,19 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
-      WINDOWS: v0.4.11-windows.2
+      WINDOWS: v0.4.12-windows
       MAC: v0.4.12-macos
     steps:
       - name: Two releases
         run: |
           cat > notes.md <<'NOTES'
           ```text
-          ░▒▓█  C L A U D E D O   0 . 4 . 1 1  █▓▒░
+          ░▒▓█  C L A U D E D O   0 . 4 . 1 2  █▓▒░
           ```
 
           Hand Claude the keyboard and mouse of your PC, one task at a time. Press <kbd>Home</kbd>, type or say what you want done, and press <kbd>Esc</kbd> at any moment to take the keys back.
 
-          ## 🪟 [Download for Windows](https://github.com/lorrohtn/claudedo/releases/download/v0.4.11-windows.2/ClaudeDo_0.4.11_x64-setup.exe)
+          ## 🪟 [Download for Windows](https://github.com/lorrohtn/claudedo/releases/download/v0.4.12-windows/ClaudeDo_0.4.12_x64-setup.exe)
 
           Windows 10 or 11, 64-bit. On a Mac? Take [ClaudeDo for macOS](https://github.com/lorrohtn/claudedo/releases/tag/v0.4.12-macos).
 
@@ -40,6 +40,12 @@ jobs:
 
           > [!NOTE]
           > This version passed its automatic tests, and was not yet tried on a real PC when this was published.
+
+          ### New in 0.4.12
+
+          - **The newest models**: Fable 5.2, Opus 5.6 and Sonnet 5.6, next to Haiku 5.5, Opus 5.5 and Sonnet 5.5. Click the model name under the text box to pick one. Which ones work depends on your Claude account.
+          - **Claude Code 2.1.354** inside the app (was 2.1.337)
+          - A new install starts with Opus 5.6. If you update, your own pick stays.
 
           ### New since the original ClaudeDo 0.4.11
 
@@ -58,22 +64,22 @@ jobs:
           1. Install what ClaudeDo needs next to it:
              - [Node.js](https://nodejs.org) 18.14 or newer
              - Windows-MCP, as a [uv](https://docs.astral.sh/uv/) tool: `uv tool install windows-mcp`
-          2. Download `ClaudeDo_0.4.11_x64-setup.exe` below and check it against `SHA256SUMS.txt`:
+          2. Download `ClaudeDo_0.4.12_x64-setup.exe` below and check it against `SHA256SUMS.txt`:
              ```powershell
-             Get-FileHash .\ClaudeDo_0.4.11_x64-setup.exe -Algorithm SHA256
+             Get-FileHash .\ClaudeDo_0.4.12_x64-setup.exe -Algorithm SHA256
              ```
           3. Quit ClaudeDo from its tray icon, if it runs, and run the installer. It installs for the current user only, in `%LOCALAPPDATA%\ClaudeDo`, and asks for no administrator rights. The installer is not signed, so Windows SmartScreen may warn about it.
           4. Open ClaudeDo with <kbd>Home</kbd>, then sign in under Settings with an account that can use Claude Code.
 
           | | |
           |:--|:--|
-          | **File** | `ClaudeDo_0.4.11_x64-setup.exe` |
-          | **Size** | 563,844,526 bytes |
-          | **SHA-256** | `a8b6f2200514aa0193b475c2f96705f91c995d280b6b8f1799a262811aa96e66` |
+          | **File** | `ClaudeDo_0.4.12_x64-setup.exe` |
+          | **Size** | 567,019,946 bytes |
+          | **SHA-256** | `7f13aaee41daf413181977dae3edef8e00abf12c163d706cc0ab83ec61779f9b` |
 
           Your settings, chats, vault and log are kept in `%APPDATA%\com.claudedo.app`. To remove ClaudeDo, use Apps in the Windows settings.
           NOTES
-          gh release edit "$WINDOWS" --title "ClaudeDo 0.4.11 for Windows" --notes-file notes.md --prerelease=false --latest
+          gh release edit "$WINDOWS" --title "ClaudeDo 0.4.12 for Windows" --notes-file notes.md --prerelease=false --latest
           # what the list of files says: the file names themselves stay as they are
           for tag in "$WINDOWS" "$MAC"; do
             gh api "repos/$GH_REPO/releases/tags/$tag" --jq '.assets[] | "\(.id) \(.name)"' | while read -r id name; do
