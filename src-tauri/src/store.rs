@@ -42,6 +42,11 @@ const SETTINGS: &str = "settings.json";
 const PINS: &str = "pins.json";
 const AS_FOUND: &str = "settings-as-found.json";
 const UNREAD: &str = "The settings file could not be read when ClaudeDo started, so ClaudeDo leaves it as it is. Quit ClaudeDo from its tray icon and start it again.";
+/// Is there such a record at all? Not on a Mac: its seal needs the key in the
+/// login Keychain, and after every update macOS would hold up the start of
+/// ClaudeDo to ask the user for it, also without a login in the vault. The
+/// tests do keep one everywhere: they seal without the Keychain.
+const RECORDS: bool = cfg!(any(windows, test));
 /// ClaudeDo's own record of what it last saved (`Record`), sealed.
 const RECORD: &str = "saved.seal";
 /// What a record starts with, before it is sealed: the way it is written.
@@ -773,6 +778,9 @@ impl Store {
     /// ClaudeDo's own record as it is on disk. None: there is none, or it
     /// cannot be opened under this user's account, or it is not a record.
     fn read_record(&self) -> Option<Record> {
+        if !RECORDS {
+            return None;
+        }
         let path = self.dir.join(RECORD);
         if fs::metadata(&path).ok()?.len() > MOST_RECORD {
             return None;
@@ -787,6 +795,9 @@ impl Store {
     /// never behind: the next start then puts back what ClaudeDo meant to
     /// save. False: it could not be written, and the log says so.
     fn write_record(&self, record: &Record) -> bool {
+        if !RECORDS {
+            return false;
+        }
         let mut packed = PACKED.to_vec();
         packed.extend(serde_json::to_vec(record).unwrap_or_default());
         let written = crate::vault::seal_own(&packed, RECORD_MARK).and_then(|sealed| {
