@@ -8,17 +8,28 @@ import { expand } from '../pins.js';
 const NEAR = 48;        // this close to the end of the chat counts as at the end
 const BY_HAND = 1200;   // a scroll this soon after the reader's wheel, key or pointer is the reader's own
 
+// A chat that was read from disk is not put in the window whole. Up to 0.5.0
+// every line was made at once and the page was measured again after each one:
+// a chat of 16,900 lines (weeks of work kept in one chat) held the window for
+// minutes before a word could be typed. Now the newest lines come first, and
+// what came before them is made when the reader scrolls up to it.
+const NEWEST = 80;      // about this many lines stand in the window when a chat opens
+const EARLIER = 160;    // about this many more come in each time the reader nears the top
+const REACH = 600;      // how near that is: this many pixels above what is in sight
+
 /** One conversation: what was said, what Claude did, and the card to answer in. */
 export function chatView(ctx, { id = null, title = '', first = '' } = {}) {
   let chatId = id;          // null until a new chat has had its first message
-  let shown = 0;            // how many of the chat's lines are on screen
+  let shown = 0;            // how many of the chat's lines the window knows of
   let ready = id === null;  // false while an earlier chat is still being read
   let sending = false;
   let steps = null;         // the run of steps the next step joins
-  const rows = new Map();   // every step on screen, by its place in the chat
+  const rows = new Map();   // every step in the window, by its place in the chat
   const early = [];         // reports that arrived before they could be placed
   const asked = [];         // what the user wrote in this chat, for pinning it as a task
   let named = title;        // what the chat is called, the name a pinned task gets at first
+  let lines = [];           // an earlier chat, as it was read
+  let oldest = 0;           // the place in it of the oldest line that stands in the window
 
   // The lines stand in `flow`, and `log` is the window they scroll in: how
   // tall the chat is and how much room it has are measured apart.
@@ -39,13 +50,12 @@ export function chatView(ctx, { id = null, title = '', first = '' } = {}) {
   let follow = true;
   let hand = 0;         // when the reader last moved the chat by hand
   let away = false;     // the window is off the screen, as the program says
-  let filling = false;  // an earlier chat is being put on screen: to its end once, when all of it stands
   let behind = false;   // the chat got lines while the window was away
   let working = ctx.run.state === 'running';  // Claude is at work, as the last word on it said
 
   const atEnd = () => log.scrollHeight - log.scrollTop - log.clientHeight < NEAR;
   const toEnd = () => { log.scrollTop = log.scrollHeight; };
-  const keep = () => { if (follow && !filling) toEnd(); };
+  const keep = () => { if (follow) toEnd(); };
   /** To the end now, and again once the page is laid out and drawn: a window that comes back gets its sizes a moment later. */
   function settle() {
     keep();
@@ -93,6 +103,48 @@ export function chatView(ctx, { id = null, title = '', first = '' } = {}) {
       + (group.failed ? `, ${group.failed} refused or failed` : '');
   }
 
+  /** The row of one step, as the list under a run shows it. */
+  function rowOf(step) {
+    const { item } = step;
+    step.row = h(step.failed ? 'li.step.step--failed' : 'li.step', null,
+      h('span.step__n', null, item.n),
+      h('span.step__tool', null, item.tool),
+      h('span.step__detail', { title: item.text }, item.text));
+    return step.row;
+  }
+
+  /** The rows of a run are made when the run is first opened: most runs of an old chat never are. */
+  function unfold(group) {
+    if (group.made) return;
+    group.made = true;
+    group.list.append(...group.steps.map(rowOf));
+  }
+
+  /** A run of steps, folded away under one line. `open`: Claude is taking these steps now. */
+  function run(open) {
+    const group = { count: 0, failed: 0, label: h('span'), list: h('ol'), steps: [], made: open, el: null };
+    const summary = h('summary', null, icon('chevron', 14), group.label);
+    group.el = h('details.steps', { open }, summary, group.list);
+    // Opened or closed by the reader: they are looking at these steps, so
+    // the chat does not move under them. Whether they are at the end is
+    // taken again once the list has opened or closed.
+    let asked = false;
+    summary.addEventListener('click', () => {
+      asked = true;
+      follow = false;
+      // about to open: its rows are there before the list shows
+      if (!group.el.open) unfold(group);
+    });
+    group.el.addEventListener('toggle', () => {
+      // opened in a way that was not a click on its line
+      if (group.el.open) unfold(group);
+      if (!asked) return;
+      asked = false;
+      follow = atEnd();
+    });
+    return group;
+  }
+
   /**
    * How a step ended. A step that was let through says nothing until then;
    * only a refusal or a failure shows. Not named settle: that is the way to
@@ -102,68 +154,107 @@ export function chatView(ctx, { id = null, title = '', first = '' } = {}) {
   function ended(index, ok) {
     const step = rows.get(index);
     const failed = ok === false;
-    if (!step || step.failed === failed) return;
+    if (!step) {
+      // a step from before what stands in the window: it is made later, with its end known
+      if (index < oldest && lines[index]?.kind === 'step') lines[index].ok = ok;
+      return;
+    }
+    if (step.failed === failed) return;
     step.failed = failed;
     step.group.failed += failed ? 1 : -1;
-    step.row.classList.toggle('step--failed', failed);
+    step.row?.classList.toggle('step--failed', failed);
     count(step.group);
   }
 
-  function add(item, live) {
-    if (away) behind = true;
-
+  /**
+   * One line of the chat as what stands in the window: a message, a remark,
+   * or a step in the run of steps before it. `into` takes what is new, `last`
+   * is the run the line may join, `index` its place in the chat. Gives back
+   * the run that the next line may join.
+   */
+  function put(into, last, item, index, live) {
     if (item.kind === 'step') {
-      if (!steps) {
-        steps = { count: 0, failed: 0, label: h('span'), list: h('ol') };
-        const summary = h('summary', null, icon('chevron', 14), steps.label);
-        const group = h('details.steps', { open: live }, summary, steps.list);
-        // Opened or closed by the reader: they are looking at these steps, so
-        // the chat does not move under them. Whether they are at the end is
-        // taken again once the list has opened or closed.
-        let asked = false;
-        summary.addEventListener('click', () => {
-          asked = true;
-          follow = false;
-        });
-        group.addEventListener('toggle', () => {
-          if (!asked) return;
-          asked = false;
-          follow = atEnd();
-        });
-        flow.append(group);
-      }
-      const row = h('li.step', null,
-        h('span.step__n', null, item.n),
-        h('span.step__tool', null, item.tool),
-        h('span.step__detail', { title: item.text }, item.text));
-      steps.count += 1;
-      steps.list.append(row);
-      rows.set(shown, { row, group: steps, failed: false });
-      count(steps);
-      ended(shown, item.ok);
-    } else {
-      steps = null;
-      if (item.kind === 'note') {
-        flow.append(h('p.note', null, item.text));
-      } else if (item.kind === 'user') {
-        asked.push(item.text);
-        // your words in a bubble on the right, exactly as you typed them
-        flow.append(h('div.msg.msg--user', { title: clock(item.at) }, item.text));
-      } else {
-        // Claude's without a bubble, the Claude app's way, and with its markdown shown as such
-        flow.append(h('div.msg.msg--claude.md', { title: clock(item.at) }, markdown(item.text)));
-      }
+      const group = last ?? run(live);
+      if (!last) into.append(group.el);
+      const step = { item, group, failed: item.ok === false, row: null };
+      group.steps.push(step);
+      group.count += 1;
+      if (step.failed) group.failed += 1;
+      if (group.made) group.list.append(rowOf(step));
+      rows.set(index, step);
+      count(group);
+      return group;
     }
+    if (item.kind === 'note') {
+      into.append(h('p.note', null, item.text));
+    } else if (item.kind === 'user') {
+      // your words in a bubble on the right, exactly as you typed them
+      into.append(h('div.msg.msg--user', { title: clock(item.at) }, item.text));
+    } else {
+      // Claude's without a bubble, the Claude app's way, and with its markdown shown as such
+      into.append(h('div.msg.msg--claude.md', { title: clock(item.at) }, markdown(item.text)));
+    }
+    return null;
+  }
 
+  /** A line that comes in now, at the end of the chat. */
+  function add(item) {
+    if (away) behind = true;
+    if (item.kind === 'user') asked.push(item.text);
+    steps = put(flow, steps, item, shown, true);
     shown += 1;
     keep();
   }
 
-  /** A report from the program: a new line, or how a step ended. Lines already on screen are skipped. */
+  // What came before the lines in the window. It stands above them for as
+  // long as there is more, and is the button for whoever does not scroll.
+  const more = h('button.earlier', { type: 'button', onclick: () => earlier(EARLIER) }, 'Show earlier messages');
+  const near = new IntersectionObserver((seen) => {
+    if (seen.some((one) => one.isIntersecting)) earlier(EARLIER);
+  }, { root: log, rootMargin: `${REACH}px 0px 0px 0px` });
+
+  /**
+   * Put about `many` of the lines before the oldest one in the window above
+   * it. A run of steps is never cut in two. What the reader is looking at
+   * stays where it is: the chat grows upwards, out of sight.
+   */
+  function earlier(many) {
+    if (!oldest) return;
+    let from = Math.max(0, oldest - many);
+    while (from > 0 && lines[from].kind === 'step' && lines[from - 1].kind === 'step') from -= 1;
+    const part = document.createDocumentFragment();
+    let last = null;
+    for (let i = from; i < oldest; i += 1) last = put(part, last, lines[i], i, false);
+    // the newest lines of all: a step that comes in now joins the run they end in
+    if (oldest === lines.length) steps = last;
+
+    // the line that stood oldest in the window is held where it is
+    const held = more.isConnected ? more.nextElementSibling : flow.firstElementChild;
+    const was = held ? held.getBoundingClientRect().top : 0;
+    oldest = from;
+    near.unobserve(more);
+    if (held) held.before(part);
+    else flow.append(part);
+    if (oldest) {
+      if (!more.isConnected) flow.prepend(more);
+      // looked at afresh: when the top is still near, the next lines follow on the next frame
+      near.observe(more);
+    } else {
+      more.remove();
+    }
+    if (follow) {
+      toEnd();
+    } else if (held) {
+      const moved = held.getBoundingClientRect().top - was;
+      if (moved) log.scrollTop += moved;
+    }
+  }
+
+  /** A report from the program: a new line, or how a step ended. Lines the window knows of are skipped. */
   function place(event) {
     if (event.chatId !== chatId) return;
     if (event.type === 'step') ended(event.index, event.ok);
-    else if (event.index >= shown) add(event.item, true);
+    else if (event.index >= shown) add(event.item);
   }
 
   async function read() {
@@ -171,16 +262,14 @@ export function chatView(ctx, { id = null, title = '', first = '' } = {}) {
       const chat = await ctx.call('load_chat', { id: chatId });
       ctx.setTitle(chat.title);
       named = chat.title;
-      // Going to the end has the whole chat laid out. Done for every line, a
-      // chat of thousands of steps took many seconds to open (up to 0.4.12).
-      filling = true;
-      try {
-        for (const item of chat.items) add(item, false);
-      } finally {
-        filling = false;
-      }
-      // a chat opens at its newest line
+      lines = chat.items;
+      shown = lines.length;
+      oldest = shown;
+      // all of it, also what does not stand in the window yet: pinning takes the whole chat
+      asked.push(...lines.filter((item) => item.kind === 'user').map((item) => item.text));
+      // a chat opens at its newest line, and with its newest lines only
       follow = true;
+      earlier(NEWEST);
       settle();
     } catch (err) {
       say(`This chat could not be opened: ${err}`);
@@ -258,6 +347,7 @@ export function chatView(ctx, { id = null, title = '', first = '' } = {}) {
     left() {
       document.removeEventListener('visibilitychange', seen);
       sized.disconnect();
+      near.disconnect();
     },
     onEvent(event) {
       if (event.type === 'item' || event.type === 'step') {

@@ -55,7 +55,9 @@ type Place = (i32, i32);
 
 /// How long Claude's pointer takes over its first way, in milliseconds. The
 /// page lets it start from under the note, so there is no distance to go by.
-const FIRST: u64 = 420;
+/// Since 0.5.0 the pointer is quicker: a click waits for it, and the user
+/// still sees where the mouse goes before it acts.
+const FIRST: u64 = 160;
 /// The moment ClaudeDo's own window gets to leave the screen before Claude
 /// looks at it, whatever else happens.
 const SHORTEST: Duration = Duration::from_millis(150);
@@ -200,7 +202,7 @@ fn glide(from: Place, to: Place) -> u64 {
     if way < 2.0 {
         return 0;
     }
-    (140.0 + way * 0.28).clamp(180.0, 520.0) as u64
+    (60.0 + way * 0.07).clamp(80.0, 160.0) as u64
 }
 
 // ---------------------------------------------------------------- the windows
@@ -695,7 +697,7 @@ mod tests {
         assert_eq!(says("click", "Click at 512, 300"), "Click at 512, 300");
         assert_eq!(says("screenshot", "Look at the screen"), "Look at the screen");
         assert_eq!(says("app", "Switch to Remote Desktop"), "Switch to Remote Desktop");
-        assert_eq!(says("login", "The password of \"lab\", hidden"), "The password of \"lab\", hidden");
+        assert_eq!(says("login", "The password of \"lab\", not shown here"), "The password of \"lab\", not shown here");
         // where it is not, the kind of step goes in front
         assert_eq!(says("type", "uptime, then Enter"), "Type uptime, then Enter");
         assert_eq!(says("shortcut", "ctrl+c"), "Press ctrl+c");
@@ -771,12 +773,12 @@ mod tests {
     fn a_longer_way_takes_longer_but_never_long() {
         assert_eq!(glide((10, 10), (10, 10)), 0);
         assert_eq!(glide((10, 10), (11, 10)), 0);
-        assert_eq!(glide((0, 0), (60, 0)), 180);
-        assert_eq!(glide((0, 0), (1000, 0)), 420);
-        assert_eq!(glide((0, 0), (300, 400)), 280);
-        assert_eq!(glide((-1920, 0), (3840, 2160)), 520);
+        assert_eq!(glide((0, 0), (60, 0)), 80);
+        assert_eq!(glide((0, 0), (1000, 0)), 130);
+        assert_eq!(glide((0, 0), (300, 400)), 95);
+        assert_eq!(glide((-1920, 0), (3840, 2160)), 160);
         // a place far off the desktop does not break the sum
-        assert_eq!(glide((i32::MIN, i32::MIN), (i32::MAX, i32::MAX)), 520);
+        assert_eq!(glide((i32::MIN, i32::MIN), (i32::MAX, i32::MAX)), 160);
         assert!(glide((0, 0), (500, 0)) < FIRST);
     }
 }

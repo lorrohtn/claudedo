@@ -11,7 +11,9 @@ import { icon } from '../icons.js';
 import { askTwice } from '../confirm.js';
 
 const ABOUT = 'Connect your 1Password account and Claude can use its logins by their names, like the logins in this vault. '
-  + 'ClaudeDo asks 1Password for a user name or a password only at the moment it types it, and keeps neither.';
+  + 'ClaudeDo asks 1Password for a password only at the moment it types it, and wipes it after. '
+  + 'While Claude works it holds the list of your logins in memory, with their user names, to search in. '
+  + 'On disk it keeps only the link, sealed like a login: which account, and the rules you give a login.';
 const ABOUT_CLI = "ClaudeDo talks to 1Password through 1Password's own command line tool, the 1Password CLI. "
   + (MAC ? 'Homebrew installs it for you, in Terminal. If it asks you something there, answer it there.' : 'winget installs it for you, in a window of its own. If it asks you something there, answer it there.');
 const ABOUT_SWITCH = 'In 1Password, open Settings > Developer and turn on "Integrate with 1Password CLI". '
@@ -20,7 +22,9 @@ const HELLO = MAC ? 'Touch ID' : 'Windows Hello';
 const ABOUT_HELLO = `1Password now asks you to approve ClaudeDo with ${HELLO}. That lasts until ClaudeDo has not asked for 10 minutes, `
   + `12 hours at most, or until you lock 1Password. Only approve ClaudeDo: when 1Password asks for another program, such as ${MAC ? 'Terminal' : 'PowerShell or a terminal'}, say no.`;
 const ABOUT_RULES = 'This counts for every login of the account. After connecting you can give one login rules of its own, or keep it from Claude.';
-const ABOUT_LINKED = `Claude gets the names of these logins, never what is in them. 1Password may ask you to approve ClaudeDo again with ${HELLO} while Claude works. `
+const ABOUT_LINKED = 'ClaudeDo gives Claude the names of these logins, the vault each is in and its web address, never a user name or a password. '
+  + 'What ClaudeDo types can be read on the screen where the field shows it, and Claude sees the screen. '
+  + `1Password may ask you to approve ClaudeDo again with ${HELLO} while Claude works. `
   + 'In 1Password\'s own reports the 1Password CLI is the program that used a login.';
 const LOCKED_LINK = '1Password is connected. Unlock the vault to use it or change it.';
 const BROKEN_LINK = MAC

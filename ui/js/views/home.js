@@ -76,9 +76,26 @@ export function homeView(ctx, params = {}) {
     h('span.notice__text', null, (/Mac/.test(navigator.platform || navigator.userAgent) ? 'Open at login' : 'Start with Windows') + ' was switched off outside ClaudeDo.'),
     h('span.notice__go', null, 'Open settings'));
 
+  // Only there when the settings file was not as ClaudeDo itself last saved
+  // it (since 0.5.1): something else changed it, and ClaudeDo put its own
+  // back, or ClaudeDo's own record of it is gone and it could not check.
+  const outside = ctx.info.settingsOutside;
+  const settingsNotice = h('button.notice', {
+    type: 'button',
+    hidden: outside !== 'restored' && outside !== 'unchecked',
+    onclick: () => {
+      ctx.info.settingsOutside = 'no';
+      ctx.open('settings');
+    },
+  },
+    h('span.notice__text', null, outside === 'unchecked'
+      ? 'ClaudeDo could not check whether its settings were changed outside ClaudeDo. Look them over, your own rules too.'
+      : 'The settings file was changed outside ClaudeDo. ClaudeDo put its own settings back.'),
+    h('span.notice__go', null, 'Open settings'));
+
   const el = h('section.home', null,
     h('p.lede', null, 'Hand Claude the keys to this computer. Esc takes them back.'),
-    h('div', null, notice, vaultNotice, startNotice, box.el, miss),
+    h('div', null, notice, vaultNotice, startNotice, settingsNotice, box.el, miss),
     list);
 
   function paintVault() {

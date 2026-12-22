@@ -12,6 +12,9 @@
 //! tools of Visual Studio and, where git is installed, asks git which commit
 //! the source is at (whisper.cpp's own build files do that; the source is in
 //! no repository, so the answer is none). Nothing is read from the network.
+//!
+//! Since 0.5.1 this script also tells the linker where Windows may look for
+//! the libraries claudedo.exe needs: in the system folder only (`system_only`).
 
 use std::env;
 use std::fs;
@@ -21,6 +24,7 @@ fn main() {
     // One answer for both halves of the program: the Rust half, which the
     // Tauri build script links, and the recogniser, which is built below.
     let within = runtime_within();
+    system_only();
     voice(within);
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         mac_helper();
@@ -29,6 +33,30 @@ fn main() {
     if let Err(error) = tauri_build::try_build(tauri_build::Attributes::new().windows_attributes(windows)) {
         println!("{error:#}");
         std::process::exit(1);
+    }
+}
+
+/// The program gets the Windows libraries it is linked to from the system
+/// folder only (since 0.5.1). ClaudeDo is installed in a folder the user can
+/// write in, and so can any program that runs as that user. Left to itself
+/// Windows looks next to claudedo.exe first for most of those libraries: a
+/// file of the right name put there would be loaded into the program that
+/// holds the key of the vault. With this flag the folder of the program is
+/// not looked in for them at all.
+///
+/// Every library the program names is one of Windows' own
+/// (`node tools/dll-check.mjs <program file>` reads that from the file).
+/// The one that comes from elsewhere, the newer comctl32, is found through
+/// the program's manifest, before Windows looks in any folder. The test
+/// program is linked the same way, so a test run shows that a program linked
+/// like this starts on the PC it is built on. What this does not cover: a
+/// library that is asked for by name while the program runs. ClaudeDo's own
+/// code does not do that; the web view of Windows loads its own files by
+/// their full path.
+fn system_only() {
+    if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        // 0x800: LOAD_LIBRARY_SEARCH_SYSTEM32
+        println!("cargo:rustc-link-arg=/DEPENDENTLOADFLAG:0x800");
     }
 }
 

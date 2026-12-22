@@ -2,8 +2,9 @@
 //!
 //! Keys are pressed by SendKeys of Windows' own
 //! .NET Framework (System.Windows.Forms), reached through Windows PowerShell
-//! and the small script engine/keys.ps1. ClaudeDo starts that script once for
-//! each of these, and for nothing else:
+//! and the small script engine/keys.ps1. Since 0.5.0 ClaudeDo starts that
+//! script once for a task and keeps it until the task ends (`Typist`); it
+//! hands it a job for each of these, and for nothing else:
 //!   - text Claude wants typed (`type_text`)
 //!   - one key or key combination Claude wants pressed (`press`)
 //!   - a user name or a password out of the vault or out of 1Password
@@ -16,8 +17,21 @@
 //! The engine (Windows-MCP) is not asked for its keyboard tools at all
 //! (policy.rs), so this is the one road a key press for Claude can take.
 //!
-//! What to press goes to the script in the environment of that one process:
-//! not on its command line and not in a file.
+//! What to press goes to the script through its standard input, a pipe only
+//! ClaudeDo holds: not on its command line, not in its environment and not in
+//! a file. The script presses nothing of a job until ClaudeDo sends it the
+//! line GO, so a last look before a login is answered before the first key,
+//! however busy this PC is. The script that typed a login is ended right
+//! after it, so the login does not stay behind in a process that lives on.
+//!
+//! Since 0.5.1 nothing a program of this user can set decides what that
+//! process loads (trust.rs, `for_typing`): Windows PowerShell is started
+//! from the place Windows itself says its system folder is, it looks for its
+//! modules in the module folder of Windows and no longer in the user's
+//! Documents first, and a variable that loads code into the .NET Framework is
+//! only there when the PC itself sets it for every user. Up to 0.5.0 a module
+//! in the user's Documents with the right name was loaded into the process
+//! that is handed the logins.
 //!
 //! One thing this program still does by itself, with SendInput: right after
 //! the emergency stop it lets go of Ctrl, Shift, Alt, the Windows key and the
@@ -38,7 +52,7 @@
 //! Claude is told so.
 
 #[cfg(windows)]
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::path::Path;
@@ -46,15 +60,15 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Child;
 #[cfg(windows)]
-use std::process::{Command, Stdio};
+use std::process::{ChildStdin, Command, Stdio};
 #[cfg(windows)]
 use std::sync::atomic::Ordering;
 use std::sync::atomic::AtomicBool;
+use std::sync::Mutex;
 #[cfg(windows)]
-use std::sync::mpsc;
-use std::time::Duration;
+use std::sync::{mpsc, Arc};
 #[cfg(windows)]
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -65,6 +79,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 
 #[cfg(windows)]
 use crate::log;
+#[cfg(windows)]
+use crate::trust;
 
 // ---------------------------------------------------------------- the script
 
@@ -74,20 +90,24 @@ use crate::log;
 const SCRIPT: &str = include_str!("../../engine/keys.ps1");
 #[cfg(windows)]
 const SCRIPT_NAME: &str = "keys.ps1";
-/// The variable the script reads what to press from.
-#[cfg(windows)]
-const WHAT: &str = "CLAUDEDO_KEYS";
 /// The pause after each character, in milliseconds, on top of the 30 or so
 /// that SendKeys takes for a character by itself. A remote desktop loses
 /// characters that come faster than its own keyboard would send them.
 #[cfg(windows)]
 const PAUSE_MS: u32 = 10;
-/// The line the script prints when its first key is about to go out.
-#[cfg(any(windows, test))]
+/// The line the script prints once it has a whole job. It then waits for
+/// the line GO before its first key.
+#[cfg(windows)]
 const READY: &str = "READY";
-/// How long the script waits between that line and its first key when the
-/// key is Esc, in milliseconds: the moment ClaudeDo needs to let go of the
-/// Esc key, so that the press is not taken for the user's stop.
+/// What lets the script go on to its first key.
+#[cfg(windows)]
+const GO_LINE: &str = "GO\n";
+/// The line the script prints when what it was given was not a job.
+#[cfg(windows)]
+const BROKEN: &str = "BROKEN";
+/// How long the script waits between GO and its first key when the key is
+/// Esc, in milliseconds: the moment ClaudeDo needs to let go of the Esc key,
+/// so that the press is not taken for the user's stop.
 #[cfg(windows)]
 const HOLD_MS: u32 = 200;
 /// Ctrl+Alt+Break in the spelling of SendKeys: the key combination the Remote
@@ -104,11 +124,12 @@ pub const MOST_TIMES: u64 = 50;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Windows PowerShell, at the place where Windows itself keeps it. Not looked
-/// up by name: a program of that name somewhere else is not run.
+/// up by name: a program of that name somewhere else is not run. Windows is
+/// asked where its system folder is (trust.rs). Up to 0.5.0 the variable
+/// SystemRoot said so, and any program of this user can set that one.
 #[cfg(windows)]
 fn powershell() -> Option<PathBuf> {
-    let windows = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("C:\\Windows"));
-    let path = windows.join("System32").join("WindowsPowerShell").join("v1.0").join("powershell.exe");
+    let path = trust::powershell_in(&trust::system_dir());
     path.is_file().then_some(path)
 }
 
@@ -319,6 +340,9 @@ pub struct Hands<'a> {
     /// (A Mac presses keys in this process and starts none.)
     #[cfg_attr(not(windows), allow(dead_code))]
     pub fence: &'a dyn Fn(&Child) -> bool,
+    /// The script of this run, once it has been started: it is kept for the
+    /// whole run and ended with it (`Typist`).
+    pub typist: &'a Mutex<Option<Typist>>,
 }
 
 /// How a job of pressing keys ended.
@@ -335,84 +359,74 @@ pub enum Typed {
     /// Not one key went out: the last look before the first key said no
     /// (`Gate`).
     Withheld,
-    /// Not one key went out: ClaudeDo itself was held up while the script
-    /// started, so a last look could not have come in time, and the script
-    /// was ended without one.
-    #[cfg_attr(not(windows), allow(dead_code))]
-    HeldUp,
 }
 
 /// One more look, at the last moment before the first key.
 ///
-/// The script says a word when its first key is about to go out and then
-/// holds on for `hold_ms`. At that word `pass` is asked, once. When it says
-/// no, the script is ended before its first key and nothing was pressed.
+/// The script says READY when it has the whole job, and then waits for the
+/// line GO. With a gate, `pass` is asked at that word, once, and GO is only
+/// sent when it says yes; when it says no, the script is ended and not one
+/// key of the job went out. Since 0.5.0 that holds however long the look
+/// takes and however busy this PC is: before, the script went on by itself
+/// after a fixed hold, and a look that came late could come too late.
 /// A login out of the vault or out of 1Password uses this to look once more
 /// at where the keyboard is (vault.rs); Claude's own press of Esc uses it to
 /// let go of the Esc key ClaudeDo listens for.
 pub struct Gate<'a> {
-    /// How long the script holds on between its word and its first key, in
-    /// milliseconds. `pass` has to answer well within that time. (On a Mac
-    /// the keys are pressed right after `pass` says yes, in this process,
-    /// so there is no script to hold.)
+    /// How long the script waits between GO and its first key, in
+    /// milliseconds. (On a Mac the keys are pressed right after `pass` says
+    /// yes, in this process, so there is no script to hold.)
     #[cfg_attr(not(windows), allow(dead_code))]
     pub hold_ms: u32,
     pub pass: &'a dyn Fn() -> bool,
 }
 
-/// When ClaudeDo itself stood still for longer than this while the script
-/// was starting, it cannot be sure it hears the script's word in time, and
-/// a key that waits for a last look is then not pressed at all.
-#[cfg_attr(not(windows), allow(dead_code))]
-const STALLED: Duration = Duration::from_millis(100);
-/// One turn of the loop that waits for the script, with room: it sleeps five
-/// milliseconds, and Windows may make that fifteen.
-#[cfg_attr(not(windows), allow(dead_code))]
-const TURN: Duration = Duration::from_millis(20);
-
-/// How long a last look may take at the most, for a gate that holds the
-/// script this long: the rest of the hold is what ClaudeDo itself may lose
-/// before it hears the script's word.
-#[cfg_attr(not(windows), allow(dead_code))]
-pub fn room(hold_ms: u32) -> Duration {
-    Duration::from_millis(u64::from(hold_ms)).saturating_sub(STALLED + TURN)
-}
-
-/// The script was ended before ClaudeDo let it go on. Was that before its
-/// first key? `since_word`: how long before its end the script may have said
-/// its word, at the most. None: it never said it, and it says it before its
-/// first key. Only a yes here lets ClaudeDo say that nothing was pressed.
-#[cfg(any(windows, test))]
-fn ended_in_time(since_word: Option<Duration>, hold_ms: u32) -> bool {
-    since_word.map_or(true, |since| since < room(hold_ms))
-}
-
-/// Did the script say its word, in all it printed?
-#[cfg(any(windows, test))]
-fn said_ready(printed: &str) -> bool {
-    printed.lines().any(|line| line.trim().trim_start_matches('\u{feff}') == READY)
-}
-
-/// Read a pipe to its end, as text whatever bytes it holds. Each line is
-/// passed on the moment it is there.
+/// How long Windows PowerShell gets to start the script, at the most.
 #[cfg(windows)]
-fn read_lines(pipe: impl Read, mut each: impl FnMut(&str)) -> String {
+const STARTING: Duration = Duration::from_secs(20);
+/// The line the script prints once it is ready for its first job.
+#[cfg(windows)]
+const WARM: &str = "WARM";
+/// How much of what PowerShell complains about is kept for the log.
+#[cfg(windows)]
+const MOST_COMPLAINED: usize = 4000;
+/// Read a pipe to its end, as text whatever bytes it holds. Each line is
+/// passed on the moment it is there, and nothing is kept.
+#[cfg(windows)]
+fn pass_lines(pipe: impl Read, mut each: impl FnMut(&str)) {
     let mut pipe = BufReader::new(pipe);
-    let mut all = Vec::new();
+    let mut line = Vec::new();
     loop {
-        let from = all.len();
-        match pipe.read_until(b'\n', &mut all) {
+        line.clear();
+        match pipe.read_until(b'\n', &mut line) {
             Ok(0) | Err(_) => break,
-            Ok(_) => each(String::from_utf8_lossy(&all[from..]).trim().trim_start_matches('\u{feff}')),
+            Ok(_) => each(String::from_utf8_lossy(&line).trim().trim_start_matches('\u{feff}')),
         }
     }
-    String::from_utf8_lossy(&all).into_owned()
 }
 
-/// The number in the last "DONE:n" or "FAILED:n" the script printed.
-#[cfg(any(windows, test))]
-fn count(said: &str) -> usize {
-    said.lines().rev().find_map(|line| line.trim().strip_prefix("DONE:").or_else(|| line.trim().strip_prefix("FAILED:")).and_then(|number| number.parse().ok())).unwrap_or(0)
+/// How a job ended, by the last line the script printed for it, and whether
+/// the script can be trusted with a next job. None: that line is not one of
+/// them.
+#[cfg(windows)]
+fn ending(line: &str) -> Option<(Typed, bool)> {
+    if line == "EMPTY" {
+        return Some((Typed::Failed("There was nothing to press.".into()), true));
+    }
+    if line == BROKEN {
+        return Some((Typed::Failed("ClaudeDo and its script for pressing keys did not understand each other, so nothing was pressed. Try once more.".into()), false));
+    }
+    if line.strip_prefix("DONE:").is_some_and(|number| number.parse::<usize>().is_ok()) {
+        return Some((Typed::All, true));
+    }
+    line.strip_prefix("FAILED:").and_then(|number| number.parse().ok()).map(|typed| (Typed::Refused(typed), true))
+}
+
+/// The job line for the script: what follows it is `what`, counted the way
+/// the script counts characters (UTF-16, as .NET keeps text).
+#[cfg(windows)]
+fn job_line(mode: &str, enter: bool, pause: u32, hold: u32, what: &str) -> String {
+    format!("JOB {mode} {} {pause} {hold} {}\n", u8::from(enter), what.encode_utf16().count())
 }
 
 #[cfg(windows)]
@@ -421,12 +435,300 @@ fn end(child: &mut Child) {
     let _ = child.wait();
 }
 
-/// Start the script and wait for it. `what` goes to it in its environment and
-/// nowhere else. `secret`: it is a login, so nothing the script or PowerShell
-/// says about it is written to the log. `gate`: asked once, the moment the
-/// script says its first key is about to go out; the script then holds on
-/// for as long as the gate says before it presses, and is ended before that
-/// when the gate says no.
+/// What Claude reads when the script took far too long with a job and was
+/// ended. `went`: it had GO, so keys may have gone out; before GO the
+/// script presses nothing.
+#[cfg(any(windows, test))]
+fn too_long(went: bool) -> &'static str {
+    if went {
+        "Pressing the keys took far too long, so ClaudeDo ended it. Look at the screen to see what arrived."
+    } else {
+        "Pressing the keys took far too long to start, so ClaudeDo ended it and nothing was pressed. Try once more."
+    }
+}
+
+/// The script for pressing keys, started once for a run and kept until the
+/// run is over. Before 0.5.0 Windows PowerShell was started again for every
+/// text and every key combination, and that start took longer than most of
+/// the typing. The jobs reach it through its standard input, a pipe only
+/// ClaudeDo holds; it is inside the fence of the run, so the emergency stop
+/// ends it with everything else, and it is ended when the run ends.
+#[cfg(windows)]
+pub struct Typist {
+    child: Child,
+    input: ChildStdin,
+    /// What the script prints, line by line, as it prints it.
+    said: mpsc::Receiver<String>,
+    /// What Windows PowerShell complains about, for the log. Only the part
+    /// of a job that typed no login ever goes there, and the script that
+    /// typed a login is not used again.
+    complained: Arc<Mutex<String>>,
+    /// The script has said it is ready for its first job.
+    warm: bool,
+}
+
+/// On a Mac the keys are pressed in this process: there is no script to keep
+/// for a run. This stands in its place, so the engine is the same on both.
+#[cfg(not(windows))]
+pub struct Typist;
+
+#[cfg(windows)]
+impl Drop for Typist {
+    fn drop(&mut self) {
+        end(&mut self.child);
+    }
+}
+
+#[cfg(windows)]
+fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(windows)]
+impl Typist {
+    /// Start the script, and put it inside the fence of the run before it
+    /// is given anything.
+    fn start(hands: &Hands) -> Result<Typist, Typed> {
+        let alive = || hands.alive.load(Ordering::SeqCst);
+        let Some(powershell) = powershell() else {
+            return Err(Typed::Failed("Windows PowerShell is not where Windows keeps it on this PC, so ClaudeDo cannot press keys.".into()));
+        };
+        let mut command = Command::new(powershell);
+        command
+            .args(["-NonInteractive", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+            .arg(hands.folder.join(SCRIPT_NAME))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .creation_flags(CREATE_NO_WINDOW);
+        // This process is handed the logins. What it loads is not left to a
+        // variable any program of this user can set (since 0.5.1, trust.rs):
+        // it looks for its commands in the module folder of Windows itself
+        // and not in the user's Documents, and a profiler of the .NET
+        // Framework that only this user's settings name is left out.
+        for (name, change) in trust::typing_changes() {
+            match change {
+                trust::Change::Set(value) => command.env(name, value),
+                trust::Change::Remove => command.env_remove(name),
+            };
+        }
+        let started = command.spawn();
+        let mut child = match started {
+            Ok(child) => child,
+            Err(error) => return Err(Typed::Failed(format!("Windows PowerShell could not be started, so nothing was pressed: {error}"))),
+        };
+        // It needs a moment to start; long before its first key it is
+        // inside the fence, where the emergency stop ends it with the rest.
+        if !(hands.fence)(&child) {
+            end(&mut child);
+            return Err(if alive() { Typed::Failed("ClaudeDo could not put the process that presses keys under the Esc stop, so nothing was pressed.".into()) } else { Typed::Stopped });
+        }
+        let Some(input) = child.stdin.take() else {
+            end(&mut child);
+            return Err(Typed::Failed("Windows PowerShell started without a line to give it the keys, so nothing was pressed.".into()));
+        };
+        // Both pipes are read on the side, so the script never waits for a reader.
+        let (tell, said) = mpsc::channel::<String>();
+        if let Some(pipe) = child.stdout.take() {
+            std::thread::spawn(move || {
+                pass_lines(pipe, |line| {
+                    let _ = tell.send(line.to_string());
+                })
+            });
+        }
+        let complained = Arc::new(Mutex::new(String::new()));
+        if let Some(pipe) = child.stderr.take() {
+            let into = complained.clone();
+            std::thread::spawn(move || {
+                pass_lines(pipe, |line| {
+                    let mut all = locked(&into);
+                    if all.len() < MOST_COMPLAINED && !line.is_empty() {
+                        all.push_str(line);
+                        all.push('\n');
+                    }
+                })
+            });
+        }
+        Ok(Typist { child, input, said, complained, warm: false })
+    }
+
+    /// Wait until the script says it is ready for its first job.
+    fn warm_up(&mut self, alive: &dyn Fn() -> bool) -> Result<(), Typed> {
+        let since = Instant::now();
+        while !self.warm {
+            match self.said.recv_timeout(Duration::from_millis(20)) {
+                Ok(line) => self.warm = line == WARM,
+                Err(mpsc::RecvTimeoutError::Timeout) if !alive() => return Err(Typed::Stopped),
+                Err(mpsc::RecvTimeoutError::Timeout) if since.elapsed() < STARTING => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    log::line("keys: the script took too long to start and was ended");
+                    return Err(Typed::Failed("Windows PowerShell took far too long to start ClaudeDo's script for pressing keys, so nothing was pressed.".into()));
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    if !alive() {
+                        return Err(Typed::Stopped);
+                    }
+                    let why = locked(&self.complained).lines().map(str::trim).find(|line| !line.is_empty()).map(|line| format!(": {}", line.chars().take(200).collect::<String>())).unwrap_or_default();
+                    log::line(&format!("keys: the script ended before its first job{why}"));
+                    return Err(Typed::Failed("Windows PowerShell did not run ClaudeDo's script for pressing keys, so nothing was pressed. The log in ClaudeDo's folder says more.".into()));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Is the script still running? It can have ended by itself between two
+    /// jobs; then a new one is started before the next.
+    fn running(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    /// Send the script the line that lets it press.
+    fn go(&mut self) -> bool {
+        self.input.write_all(GO_LINE.as_bytes()).and_then(|()| self.input.flush()).is_ok()
+    }
+
+    /// One job: hand it to the script and wait for its end. The second half
+    /// of the answer: the script can stay for the next job.
+    fn job(&mut self, alive: &dyn Fn() -> bool, mode: &str, what: &str, enter: bool, secret: bool, gate: Option<&Gate>) -> (Typed, bool) {
+        // nothing of an earlier job is still to be read
+        while self.said.try_recv().is_ok() {}
+        let complained_from = locked(&self.complained).len();
+        let hold = gate.map_or(0, |gate| gate.hold_ms);
+        let line = job_line(mode, enter, PAUSE_MS, hold, what);
+        // Without a last look GO goes along with the job. With one, it waits
+        // until the script has the job and the look has said yes.
+        let sent = self
+            .input
+            .write_all(line.as_bytes())
+            .and_then(|()| self.input.write_all(what.as_bytes()))
+            .and_then(|()| if gate.is_none() { self.input.write_all(GO_LINE.as_bytes()) } else { Ok(()) })
+            .and_then(|()| self.input.flush());
+        if let Err(error) = sent {
+            if !alive() {
+                return (Typed::Stopped, false);
+            }
+            log::line(&format!("keys: the job did not reach the script: {}", error.kind()));
+            return (Typed::Failed("ClaudeDo's script for pressing keys did not take the job, so nothing was pressed. Try once more.".into()), false);
+        }
+        let since = Instant::now();
+        let limit = Duration::from_secs(20) + Duration::from_millis(300) * what.chars().count() as u32;
+        // the look that is still to be taken, and whether GO has gone out
+        let mut gate = gate;
+        let mut went = gate.is_none();
+        let mut heard: Vec<String> = Vec::new();
+        loop {
+            // a moment for what the script prints, and then all of it
+            let mut gone = false;
+            match self.said.recv_timeout(Duration::from_millis(5)) {
+                Ok(line) => heard.push(line),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => gone = true,
+            }
+            while !gone {
+                match self.said.try_recv() {
+                    Ok(line) => heard.push(line),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => gone = true,
+                }
+            }
+            if !went && heard.iter().any(|line| line == READY) {
+                // The script has the job and waits for GO: not one key has
+                // gone out, and none goes out until the look says yes.
+                if let Some(asked) = gate.take() {
+                    if !alive() {
+                        end(&mut self.child);
+                        return (Typed::Stopped, false);
+                    }
+                    if !(asked.pass)() {
+                        end(&mut self.child);
+                        return (if alive() { Typed::Withheld } else { Typed::Stopped }, false);
+                    }
+                }
+                if !alive() {
+                    end(&mut self.child);
+                    return (Typed::Stopped, false);
+                }
+                if !self.go() {
+                    // it never had GO, so it pressed nothing
+                    end(&mut self.child);
+                    if !alive() {
+                        return (Typed::Stopped, false);
+                    }
+                    return (self.lost(complained_from, secret, false), false);
+                }
+                went = true;
+            }
+            if let Some((typed, keep)) = heard.iter().find_map(|line| ending(line)) {
+                if !alive() {
+                    return (Typed::Stopped, false);
+                }
+                return (typed, keep);
+            }
+            if gone {
+                end(&mut self.child);
+                if !alive() {
+                    return (Typed::Stopped, false);
+                }
+                return (self.lost(complained_from, secret, went), false);
+            }
+            if !alive() {
+                end(&mut self.child);
+                return (Typed::Stopped, false);
+            }
+            if since.elapsed() >= limit {
+                end(&mut self.child);
+                log::line(if went { "keys: the script took too long and was ended" } else { "keys: the script took too long before the first key and was ended" });
+                return (Typed::Failed(too_long(went).into()), false);
+            }
+        }
+    }
+
+    /// The script ended by itself in the middle of a job. `went`: it had
+    /// GO, so keys may have gone out.
+    fn lost(&self, complained_from: usize, secret: bool, went: bool) -> Typed {
+        let complained = locked(&self.complained);
+        let why = if secret { String::new() } else { complained.get(complained_from..).unwrap_or("").lines().map(str::trim).find(|line| !line.is_empty()).map(|line| format!(": {}", line.chars().take(200).collect::<String>())).unwrap_or_default() };
+        if went {
+            log::line(&format!("keys: the script ended in the middle of a job{why}"));
+            Typed::Failed("Windows PowerShell stopped running ClaudeDo's script for pressing keys. Look at the screen to see what arrived. The log in ClaudeDo's folder says more.".into())
+        } else {
+            log::line(&format!("keys: the script ended before the first key of a job{why}"));
+            Typed::Failed("Windows PowerShell stopped running ClaudeDo's script for pressing keys before its first key, so nothing was pressed. Try once more.".into())
+        }
+    }
+}
+
+/// Start the script for this run when it is not there yet, without waiting
+/// for it: the first text then needs no wait for Windows PowerShell. Nothing
+/// is pressed here.
+#[cfg(windows)]
+pub fn warm(hands: &Hands) {
+    if !hands.alive.load(Ordering::SeqCst) || !script_in(hands.folder) {
+        return;
+    }
+    let mut slot = locked(hands.typist);
+    if slot.is_none() {
+        match Typist::start(hands) {
+            Ok(typist) => *slot = Some(typist),
+            Err(Typed::Stopped) => {}
+            Err(_) => log::line("keys: the script could not be started ahead"),
+        }
+    }
+}
+
+/// Nothing has to be started ahead on a Mac.
+#[cfg(not(windows))]
+pub fn warm(hands: &Hands) {
+    let _ = hands.typist;
+}
+
+/// Hand one job to the script of this run, starting it first when it is
+/// not there yet, and wait for its end. `what` goes to it through its
+/// standard input and nowhere else. `secret`: it is a login, so nothing the
+/// script or PowerShell says about it is written to the log, and the script
+/// is ended after it. `gate`: asked once, when the script has the job and
+/// waits; it presses only after a yes, and is ended without a key on a no.
 #[cfg(windows)]
 fn run(hands: &Hands, mode: &str, what: &str, enter: bool, secret: bool, gate: Option<&Gate>) -> Typed {
     let alive = || hands.alive.load(Ordering::SeqCst);
@@ -436,138 +738,37 @@ fn run(hands: &Hands, mode: &str, what: &str, enter: bool, secret: bool, gate: O
     if !script_in(hands.folder) {
         return Typed::Failed("ClaudeDo's script for pressing keys (keys.ps1 in its engine folder) is missing or was changed, so nothing was pressed. Installing ClaudeDo again puts it back.".into());
     }
-    let Some(powershell) = powershell() else {
-        return Typed::Failed("Windows PowerShell is not where Windows keeps it on this PC, so ClaudeDo cannot press keys.".into());
-    };
-    let pause = PAUSE_MS.to_string();
-    let hold = gate.map_or(0, |gate| gate.hold_ms).to_string();
-    let started = Command::new(powershell)
-        .args(["-NonInteractive", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
-        .arg(hands.folder.join(SCRIPT_NAME))
-        .args(["-mode", mode, "-enter", if enter { "1" } else { "0" }, "-pause", pause.as_str(), "-hold", hold.as_str()])
-        .env(WHAT, what)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn();
-    let mut child = match started {
-        Ok(child) => child,
-        Err(error) => return Typed::Failed(format!("Windows PowerShell could not be started, so nothing was pressed: {error}")),
-    };
-    // From this moment the script runs, so a moment ClaudeDo stands still
-    // counts from here: also one while the process is put inside the fence.
-    let since = Instant::now();
-    // PowerShell needs a moment to start; long before its first key it is
-    // inside the fence, where the emergency stop ends it with the rest.
-    if !(hands.fence)(&child) {
-        end(&mut child);
-        return if alive() { Typed::Failed("ClaudeDo could not put the process that presses keys under the Esc stop, so nothing was pressed.".into()) } else { Typed::Stopped };
+    let mut slot = locked(hands.typist);
+    if slot.as_mut().is_some_and(|typist| !typist.running()) {
+        // it ended by itself since its last job: nothing was handed to it yet
+        log::line("keys: the script of this run had ended by itself, a new one is started");
+        *slot = None;
     }
-    // Both pipes are read to their end on the side, so the script never waits
-    // for a reader. Its word that it is ready comes across as it is printed.
-    let (tell, told) = mpsc::channel::<()>();
-    let said = child.stdout.take().map(|pipe| {
-        std::thread::spawn(move || {
-            read_lines(pipe, |line| {
-                if line == READY {
-                    let _ = tell.send(());
-                }
-            })
-        })
-    });
-    let complained = child.stderr.take().map(|pipe| std::thread::spawn(move || read_lines(pipe, |_| {})));
-    let limit = Duration::from_secs(20) + Duration::from_millis(300) * what.chars().count() as u32;
-    // the gate is still to be asked: from here until the script's word
-    let mut gate = gate;
-    let mut before = since;
-    let status = loop {
-        if let Some(asked) = gate {
-            // The script holds on for a fixed time after its word, whether
-            // ClaudeDo heard that word or not. So where ClaudeDo itself was
-            // held up, the word may have been said a while ago already, and
-            // the last look would come too late to count: the script is ended
-            // without that look.
-            let gap = before.elapsed();
-            let stalled = gap > STALLED;
-            if stalled || told.try_recv().is_ok() {
-                gate = None;
-                let asked_at = Instant::now();
-                if stalled || !(asked.pass)() {
-                    end(&mut child);
-                    if !alive() {
-                        return Typed::Stopped;
-                    }
-                    // The script is ended. Was that before its first key? Only
-                    // then does ClaudeDo say that nothing was pressed.
-                    let since_word = if stalled {
-                        // What the script printed tells whether it had said its
-                        // word at all. If it had, that was at some moment while
-                        // ClaudeDo stood still: at most that long ago.
-                        let printed = said.and_then(|reader| reader.join().ok()).unwrap_or_default();
-                        said_ready(&printed).then_some(gap)
-                    } else {
-                        // Its word was heard at most a stall and one turn of
-                        // this loop after it was said (`room` counts those), and
-                        // the no came this long after that.
-                        Some(asked_at.elapsed())
-                    };
-                    let in_time = ended_in_time(since_word, asked.hold_ms);
-                    return match (stalled, in_time) {
-                        (true, true) => {
-                            log::line("keys: claudedo was held up while the script started, so not one key was pressed");
-                            Typed::HeldUp
-                        }
-                        (true, false) => {
-                            log::line("keys: claudedo was held up for so long that a first key may have gone out before the script was ended");
-                            Typed::Refused(0)
-                        }
-                        (false, true) => Typed::Withheld,
-                        (false, false) => {
-                            log::line("keys: the last look took too long, a first key may have gone out before the script was ended");
-                            Typed::Refused(0)
-                        }
-                    };
-                }
-            }
-            before = Instant::now();
+    if slot.is_none() {
+        match Typist::start(hands) {
+            Ok(typist) => *slot = Some(typist),
+            Err(typed) => return typed,
         }
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) if !alive() => {
-                end(&mut child);
-                return Typed::Stopped;
-            }
-            Ok(None) if since.elapsed() < limit => std::thread::sleep(Duration::from_millis(5)),
-            _ => {
-                end(&mut child);
-                break None;
+    }
+    let Some(typist) = slot.as_mut() else { return Typed::Stopped };
+    if let Err(typed) = typist.warm_up(&alive) {
+        *slot = None;
+        return typed;
+    }
+    let (typed, keep) = typist.job(&alive, mode, what, enter, secret, gate);
+    if !keep || secret {
+        // Ended, no longer to be trusted with a next job, or it typed a login:
+        // a login does not stay behind in a script that lives on, so that
+        // script is ended here.
+        *slot = None;
+        // A fresh one is started for what comes next, without waiting for it.
+        if secret && keep && alive() {
+            if let Ok(fresh) = Typist::start(hands) {
+                *slot = Some(fresh);
             }
         }
-    };
-    let said = said.and_then(|reader| reader.join().ok()).unwrap_or_default();
-    let complained = complained.and_then(|reader| reader.join().ok()).unwrap_or_default();
-    if !alive() {
-        return Typed::Stopped;
     }
-    if gate.is_some() && said_ready(&said) {
-        // it said its word and went on without ClaudeDo ever hearing it
-        log::line("keys: the script said its word and claudedo never heard it, so the last look was not taken");
-    }
-    match status.map(|status| status.code()) {
-        Some(Some(0)) => Typed::All,
-        Some(Some(3)) => Typed::Refused(count(&said)),
-        Some(Some(2)) => Typed::Failed("There was nothing to press.".into()),
-        None => {
-            log::line("keys: the script took too long and was ended");
-            Typed::Failed("Pressing the keys took far too long, so ClaudeDo ended it. Look at the screen to see what arrived.".into())
-        }
-        Some(code) => {
-            let why = if secret { String::new() } else { complained.lines().map(str::trim).find(|line| !line.is_empty()).map(|line| format!(": {}", line.chars().take(200).collect::<String>())).unwrap_or_default() };
-            log::line(&format!("keys: the script ended with {code:?}{why}"));
-            Typed::Failed("Windows PowerShell did not run ClaudeDo's script for pressing keys, so nothing was pressed. The log in ClaudeDo's folder says more.".into())
-        }
-    }
+    typed
 }
 
 #[cfg(windows)]
@@ -1225,20 +1426,47 @@ mod tests {
         assert!(typable(&"a".repeat(MOST_TEXT + 1)).is_err());
     }
 
+    #[test]
+    fn a_job_that_takes_far_too_long_says_whether_keys_can_have_gone_out() {
+        assert!(too_long(true).contains("Look at the screen"));
+        assert!(too_long(false).contains("nothing was pressed"));
+        assert!(!too_long(false).contains("arrived"));
+    }
+
     #[cfg(windows)]
     #[test]
-    fn the_script_is_plain_and_reads_nothing_but_its_variable() {
+    fn the_script_is_plain_and_reads_nothing_but_its_input() {
         // Windows PowerShell reads a script without a mark as the old code page: plain characters only
         assert!(SCRIPT.is_ascii());
         assert!(!SCRIPT.contains('`'));
-        assert!(SCRIPT.contains("[Environment]::GetEnvironmentVariable('CLAUDEDO_KEYS')"));
+        // what to press comes through its standard input, as UTF-8, and nowhere else
+        assert!(SCRIPT.contains("[Console]::OpenStandardInput()"));
+        assert!(SCRIPT.contains("System.Text.UTF8Encoding"));
+        assert!(!SCRIPT.contains("GetEnvironmentVariable"));
+        assert!(SCRIPT.contains("Add-Type -AssemblyName System.Windows.Forms"));
         assert!(SCRIPT.contains("[System.Windows.Forms.SendKeys]::SendWait("));
-        // it says when its first key is about to go out, in the word this program listens for
-        assert!(SCRIPT.contains(&format!("[Console]::Out.WriteLine('{READY}')")));
-        // nothing is compiled, nothing is read from a file or from standard input
-        for word in ["DllImport", "TypeDefinition", "$input", "Get-Content", "ReadAllText", "Invoke-Expression"] {
+        // it says when it is ready and when its first key is about to go out, in the words this program listens for
+        assert!(SCRIPT.contains(&format!("Say '{WARM}'")));
+        assert!(SCRIPT.contains(&format!("Say '{READY}'")));
+        assert!(SCRIPT.contains("Say 'EMPTY'"));
+        // nothing is compiled, nothing is run from what it reads, nothing is read from a file
+        for word in ["DllImport", "TypeDefinition", "$input", "Get-Content", "ReadAllText", "Invoke-Expression", "iex ", "FromBase64String", "EncodedCommand", "ScriptBlock", "Invoke-Command", "Start-Process"] {
             assert!(!SCRIPT.contains(word), "{word} does not belong in the script");
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_job_is_one_line_and_its_characters() {
+        assert_eq!(job_line("text", true, 10, 0, "abc"), "JOB text 1 10 0 3\n");
+        assert_eq!(job_line("keys", false, 10, 200, "{ESC}"), "JOB keys 0 10 200 5\n");
+        // counted the way .NET counts: a character outside the first plane is two
+        assert_eq!(job_line("text", false, 10, 0, "é€"), "JOB text 0 10 0 2\n");
+        assert_eq!(job_line("text", false, 10, 0, "a\u{1F600}"), "JOB text 0 10 0 3\n");
+        // line breaks are part of the characters, not the end of the job
+        assert_eq!(job_line("text", false, 10, 0, "one\r\ntwo"), "JOB text 0 10 0 8\n");
+        // the script reads the same six parts
+        assert!(SCRIPT.contains("$parts.Length -ne 6 -or $parts[0] -ne 'JOB'"));
     }
 
     #[cfg(windows)]
@@ -1254,46 +1482,37 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn the_last_look_has_room_before_the_first_key() {
-        // the script waits for its hold between its word and its first key: it has that switch
-        assert!(SCRIPT.contains("$hold"));
-        // ClaudeDo's own Esc: the Esc key is let go of well within the hold
-        assert!(room(HOLD_MS) >= Duration::from_millis(50));
-        // what is left of a hold for the look itself
-        assert_eq!(room(400), Duration::from_millis(280));
-        assert_eq!(room(100), Duration::ZERO);
+    fn not_one_key_goes_out_before_go() {
+        // the script waits for GO after READY, and for nothing else
+        let ready = SCRIPT.find("Say 'READY'").unwrap();
+        let wait = SCRIPT.find("$go = $reader.ReadLine()").unwrap();
+        let first_key = SCRIPT.find("[System.Windows.Forms.SendKeys]::SendWait($keys)").unwrap();
+        let loop_start = SCRIPT.find("while ($true)").unwrap();
+        assert!(loop_start < ready && ready < wait && wait < first_key);
+        assert!(SCRIPT.contains("if ($go -ne 'GO')"));
+        // the hold comes after GO, and the empty job is only said after GO too
+        let hold = SCRIPT.find("if ($hold -gt 0)").unwrap();
+        let empty = SCRIPT.rfind("Say 'EMPTY'").unwrap();
+        assert!(wait < hold && hold < first_key && wait < empty);
+        assert_eq!(GO_LINE, "GO\n");
     }
 
+    #[cfg(windows)]
     #[test]
-    fn nothing_was_pressed_is_only_said_when_it_is_sure() {
-        // the script never said its word: it never came to its first key
-        assert!(ended_in_time(None, 400));
-        assert!(ended_in_time(None, 0));
-        // it said its word and was ended well within its hold
-        assert!(ended_in_time(Some(Duration::ZERO), 200));
-        assert!(ended_in_time(Some(Duration::from_millis(150)), 400));
-        assert!(ended_in_time(Some(Duration::from_millis(279)), 400));
-        // it was ended so late that its hold may have been over
-        assert!(!ended_in_time(Some(Duration::from_millis(280)), 400));
-        assert!(!ended_in_time(Some(Duration::from_secs(2)), 400));
-        assert!(!ended_in_time(Some(Duration::from_millis(101)), 200));
-        // a gate without a hold leaves no time at all
-        assert!(!ended_in_time(Some(Duration::ZERO), 0));
-        // the word is found in what the script printed, and nothing else passes for it
-        assert!(said_ready("READY\r\n"));
-        assert!(said_ready("\u{feff}READY\r\nDONE:3\r\n"));
-        assert!(said_ready("noise\n  READY  \nFAILED:0\n"));
-        assert!(!said_ready(""));
-        assert!(!said_ready("FAILED:0\r\n"));
-        assert!(!said_ready("NOT READY\r\n"));
-        assert!(!said_ready("READY?\r\n"));
-    }
-
-    #[test]
-    fn the_script_says_how_far_it_came() {
-        assert_eq!(count("READY\r\nDONE:12\r\n"), 12);
-        assert_eq!(count("noise\nFAILED:3\n"), 3);
-        assert_eq!(count(""), 0);
+    fn the_script_says_how_a_job_ended() {
+        assert_eq!(ending("DONE:12"), Some((Typed::All, true)));
+        assert_eq!(ending("DONE:0"), Some((Typed::All, true)));
+        assert_eq!(ending("FAILED:3"), Some((Typed::Refused(3), true)));
+        assert_eq!(ending("EMPTY"), Some((Typed::Failed("There was nothing to press.".into()), true)));
+        // a script that did not understand its job is not given another
+        assert!(matches!(ending("BROKEN"), Some((Typed::Failed(_), false))));
+        for line in ["READY", "WARM", "GO", "", "DONE:", "DONE:x", "FAILED:", "noise", "done:3", "broken"] {
+            assert_eq!(ending(line), None, "{line:?}");
+        }
+        // what the script prints for those
+        for word in ["DONE:$typed", "FAILED:$typed", "'DONE:1'", "'FAILED:0'", "Say 'BROKEN'"] {
+            assert!(SCRIPT.contains(word), "{word}");
+        }
     }
 
     #[cfg(target_os = "macos")]

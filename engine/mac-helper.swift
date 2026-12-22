@@ -134,6 +134,11 @@ func frontApp() -> NSRunningApplication? {
     NSWorkspace.shared.frontmostApplication
 }
 
+/// Is this name of a program 1Password's? The titles of its windows name items.
+func onePassword(_ name: String) -> Bool {
+    name.lowercased().replacingOccurrences(of: " ", with: "").contains("1password")
+}
+
 func windows() -> [[String: Any]] {
     let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
     guard let info = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else { return [] }
@@ -144,7 +149,7 @@ func windows() -> [[String: Any]] {
         list.append([
             "program": w[kCGWindowOwnerName as String] as? String ?? "",
             "pid": w[kCGWindowOwnerPID as String] as? Int ?? 0,
-            "title": w[kCGWindowName as String] as? String ?? "",
+            "title": onePassword(w[kCGWindowOwnerName as String] as? String ?? "") ? "" : w[kCGWindowName as String] as? String ?? "",
             "x": bounds["X"] ?? 0, "y": bounds["Y"] ?? 0,
             "width": bounds["Width"] ?? 0, "height": bounds["Height"] ?? 0,
         ])
@@ -268,6 +273,12 @@ func tree(withText: Bool) -> [String: Any] {
         fail("ClaudeDo may not read windows yet: allow it in System Settings > Privacy & Security > Accessibility")
     }
     guard let app = frontApp() else { fail("no program is in front") }
+    // 1Password may be on a picture of the screen, but nothing in its window is
+    // read out: a field there can hold a password that is shown as dots
+    if isOnePassword(app) {
+        return ["ok": true, "program": app.localizedName ?? "", "window": "",
+                "window_frame": ["x": 0, "y": 0, "width": 0, "height": 0], "elements": [[String: Any]]()]
+    }
     // one second at most for each question, for every program (the system-wide element sets it for all)
     AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 1.0)
     let element = AXUIElementCreateApplication(app.processIdentifier)

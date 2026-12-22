@@ -158,6 +158,13 @@ for (const [name, text] of [
   ['deep lists', Array.from({ length: 60 }, (_, n) => `${' '.repeat(n * 2)}- x`).join('\n')],
   ['many stars in a row', '*'.repeat(50000)],
   ['a long table', `| a | b |\n| - | - |\n${'| 1 | 2 |\n'.repeat(4000)}`],
+  // what kept the window busy for minutes up to 0.5.0
+  ['a title of spaces and a line separator', `#${' '.repeat(20000)}\u2028x`],
+  ['a title of spaces and a paragraph separator', `# a${' '.repeat(20000)}\u2029${' '.repeat(20000)}#`],
+  ['a long line of dashes and spaces', `a | b\n---${' '.repeat(40000)}x`],
+  ['a long rule that is none', `- - -${' '.repeat(40000)}x`],
+  ['a table of very many columns', `${'|a'.repeat(14000)}\n${'|-'.repeat(14000)}`],
+  ['many long titles', `#${' '.repeat(900)}x\n`.repeat(60)],
 ]) {
   const since = Date.now();
   const got = render(text);
@@ -167,6 +174,20 @@ for (const [name, text] of [
   console.log(`  ${name}: ${took} ms`);
 }
 holds('a text that is too long is shown as written', render('**a** '.repeat(20000)).startsWith('<p.md__plain>**a**'));
+
+// the signs of Unicode that end a line end one here too
+same('a line separator ends a line', '# Title\u2028text\u2029more', '<div.md__h data-level=1>Title</div>' + P('text<br></br>more'));
+// a line that is too long for a title, a rule or the dashes of a table is text
+holds('a very long title is text', render(`# ${'a'.repeat(1200)}`).startsWith('<p.md__p># aaa'));
+holds('a title of a thousand characters is a title', render(`# ${'a'.repeat(998)}`).startsWith('<div.md__h'));
+holds('a very long rule is text', render(`${'- '.repeat(600)}`).startsWith('<ul.md__list>') || render(`${'- '.repeat(600)}`).startsWith('<p.md__p>'));
+// a table keeps to forty columns and six thousand cells
+const wide = (n) => `${'| a '.repeat(n)}|\n${'| - '.repeat(n)}|\n${'| 1 '.repeat(n)}|`;
+holds('a table of forty columns is a table', render(wide(40)).startsWith('<div.md__scroll><table.md__table>'));
+holds('a table of forty-one columns is text', !render(wide(41)).includes('<table'));
+const tall = render(`| a | b |\n| - | - |\n${'| 1 | 2 |\n'.repeat(4000)}`);
+holds('a table ends at six thousand cells', tall.split('<tr>').length - 1 === 3001);
+holds('and its other rows follow as text', tall.includes('</table></div><p.md__p>| 1 | 2 |'));
 
 console.log(`${count - failed} of ${count} hold`);
 process.exitCode = failed ? 1 : 0;

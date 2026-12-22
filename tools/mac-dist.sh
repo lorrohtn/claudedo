@@ -89,6 +89,13 @@ if ! tauri build --bundles app,dmg; then
   tauri bundle --bundles dmg
 fi
 
+# nothing in the program may name a folder of yours
+if grep -qaF "$HOME/" "$work/claudedo/src-tauri/target/release/claudedo"; then
+  echo "The program names your home folder: it is not put in release/."
+  echo "Was it stripped? Run cargo through rustup, not from the folder of a toolchain."
+  exit 1
+fi
+
 version="$(node -p "require('$root/src-tauri/tauri.conf.json').version")"
 mkdir -p release
 dmg="$(ls "$work"/claudedo/src-tauri/target/release/bundle/dmg/*.dmg | head -1)"

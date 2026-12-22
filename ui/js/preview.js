@@ -23,6 +23,8 @@
 //   ?onepassword=off       the CLI is there, its link in 1Password is off
 //   ?onepassword=ready     the CLI is there and 1Password answers
 //   ?onepassword=linked    a made-up 1Password account is connected
+//   ?long=16900            one more chat, with that many made-up lines: weeks of
+//                          work in one chat, to judge how fast a very long chat opens
 // Nothing of 1Password is asked here: no CLI, no winget, no link is opened.
 // Without ?vault the vault has no password yet and holds logins the way
 // ClaudeDo 0.3 left them, which is what the first start of 0.4 looks like.
@@ -114,7 +116,7 @@ function seed(now) {
       ['note', 'ClaudeDo took Remote Desktop out of full screen with Ctrl+Alt+Break: in full screen the Esc key cannot stop Claude. When the task ends by itself, ClaudeDo puts it back.'],
       ['step', 'screenshot', 'Look at the screen'],
       ['step', 'click', 'Click at 640, 412'],
-      ['step', 'login', 'The password of "lab servers", hidden'],
+      ['step', 'login', 'The password of "lab servers", not shown here'],
       ['step', 'type', 'vgs volgroup00, then Enter'],
       ['step', 'screenshot', 'Look at the screen'],
       ['step', 'type', 'lvextend -r -L +2G /dev/volgroup00/usr, then Enter'],
@@ -131,7 +133,7 @@ function seed(now) {
       ['step', 'logins', 'The names in the vault'],
       ...servers.flatMap((name) => [
         ['step', 'type', `ssh ops@${name}, then Enter`],
-        ['step', 'login', 'The password of "lab servers", hidden'],
+        ['step', 'login', 'The password of "lab servers", not shown here'],
         ['step', 'type', 'uptime, then Enter'],
         ['step', 'screenshot', 'Look at the screen'],
         ['step', 'type', 'exit, then Enter'],
@@ -187,12 +189,43 @@ function seed(now) {
       ['step', 'snapshot', 'Read what is on the screen'],
       ['step', 'app', 'Switch to lab-jump - Remote Desktop Connection'],
       ['step', 'type', 'ssh ops@lab-01, then Enter'],
-      ['step', 'login', 'The password of "lab servers", hidden'],
+      ['step', 'login', 'The password of "lab servers", not shown here'],
       ['step', 'type', 'cat /var/run/reboot-required, then Enter'],
       ['step', 'screenshot', 'Look at the screen', null],
       ['note', 'Stopped after step 6.'],
     ]),
   ];
+}
+
+/**
+ * A made-up chat of `lines` lines, shaped like weeks of work kept in one chat:
+ * a task every few runs, four to sixteen steps a run, a short report after
+ * each, now and then a long one or a stop.
+ */
+function longChat(now, lines) {
+  const items = [];
+  const start = now - 8 * DAY;
+  let at = start;
+  let task = 0;
+  while (items.length < lines) {
+    task += 1;
+    if (task % 6 === 1) items.push({ kind: 'user', at: (at += 5000), text: `Made-up task ${task}: check the next five lab servers and tell me what you found.` });
+    const steps = 4 + ((task * 7) % 13);
+    for (let n = 1; n <= steps && items.length < lines; n += 1) {
+      const [tool, text] = SCRIPT[(task + n) % SCRIPT.length];
+      items.push({ kind: 'step', at: (at += 2000), n, tool, text, ok: !(task % 41 === 0 && n === 2) });
+    }
+    if (items.length >= lines) break;
+    if (task % 20 === 0) {
+      items.push({ kind: 'note', at: (at += 1000), text: `Stopped after step ${steps}.` });
+    } else {
+      const text = task % 9 === 0
+        ? WRITTEN
+        : `Made-up report ${task}. lab-0${1 + (task % 5)} is done: **/usr** has room again and \`df -h\` shows it.\n\n- nothing was deleted\n- no service was restarted`;
+      items.push({ kind: 'claude', at: (at += 3000), text });
+    }
+  }
+  return { id: 'demo-long', title: `A very long chat, ${items.length} made-up lines`, createdAt: start, updatedAt: at, items };
 }
 
 const later = (value, ms) => new Promise((resolve) => { setTimeout(() => resolve(value), ms); });
@@ -201,6 +234,9 @@ export function createPreview() {
   const chats = seed(Date.now());
   // one pinned task, as a user would have it
   const pins = [{ id: '1', name: 'Self assessments', text: 'Open the Claude app, open the chat "Self assessments" and follow what it says: open the dashboards from CtrlTab, log in, and take a screenshot of each.', createdAt: Date.now() }];
+  // ?long=16900: one more chat, of that many made-up lines
+  const long = Math.floor(Number(new URLSearchParams(window.location.search).get('long'))) || 0;
+  if (long > 0) chats.push(longChat(Date.now(), Math.min(long, 200000)));
   const settings = {
     hotkey: 'Home',
     mic_key: 'End',
@@ -213,6 +249,7 @@ export function createPreview() {
     font: 'dyslexic',
     tools: { powershell: false, files: false, system: false, web: true },
     watch: true,
+    turbo: false,
     rules: '',
     voice: '',
     auto_send: false,
@@ -606,6 +643,7 @@ export function createPreview() {
         font: ['dyslexic', 'inter', 'system'].includes(next.font) ? next.font : 'dyslexic',
         tools: { ...settings.tools, ...next.tools },
         watch: next.watch !== false,
+        turbo: next.turbo === true,
         // as the program keeps them: line ends of one kind, nothing around the text, 4000 characters at most
         rules: String(next.rules ?? '').replace(/\r\n?/g, '\n').trim().slice(0, 4000),
         // a short code, "auto", or nothing: the language Windows is shown in
@@ -814,12 +852,14 @@ export function createPreview() {
     quit_app() {},
 
     app_info: () => ({
-      version: '0.4.13',
+      version: '0.5.2',
       dataDir: 'C:\\Users\\you\\AppData\\Roaming\\com.claudedo.app',
       hotkeyTaken: false,
       micKeyTaken: false,
       // ?autostart=dropped: "Start with Windows" was on and went off outside ClaudeDo
       autostartDropped: new URLSearchParams(window.location.search).get('autostart') === 'dropped',
+      // ?settings=restored or ?settings=unchecked shows what the home view says then
+      settingsOutside: new URLSearchParams(window.location.search).get('settings') || 'no',
     }),
   };
 
