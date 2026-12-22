@@ -20,12 +20,30 @@
 //!     ClaudeDo holds it
 //!   - JSON files and a log in its own folder under %APPDATA%. Logins are
 //!     sealed there with Windows' own data protection and, when the user
-//!     sets one, under a vault password of their own (vault.rs)
+//!     sets one, under a vault password of their own (vault.rs). Since 0.5.1
+//!     a sealed record of the settings and of the stop stands next to them:
+//!     a settings file that was changed outside ClaudeDo is put back from it,
+//!     at the start and when a task ends, and the window says so (store.rs).
+//!     What Claude saves without saying where lands in a folder of its own,
+//!     ClaudeDoWork\work under %LOCALAPPDATA%, no longer inside that folder
+//!   - at its start it takes a few variables out of its own environment, and
+//!     so out of that of everything it starts: the ones that make the web
+//!     view of Windows or Node.js load code or let another program read
+//!     along. The log gets their names, never what was in them (trust.rs)
 //!   - while Claude works: one helper process, Node.js running
 //!     engine/sidecar.mjs, held in a job object. The helper starts Claude
 //!     Code and the Windows-MCP engine; the engine sees the screen and uses
 //!     the mouse. ClaudeDo decides per action whether it may happen
-//!     (engine.rs, policy.rs, guard.rs)
+//!     (engine.rs, policy.rs, guard.rs). Since 0.5.1 the helper is only
+//!     started while its file reads the same as the copy built into this
+//!     program, and node.exe, claude.exe and op.exe only when Windows says
+//!     their maker signed them: Windows is asked about the file on this PC,
+//!     and nothing is fetched for that (trust.rs). And about ten times a
+//!     second Windows is asked which processes are in that job object, and
+//!     of each new one the name of its program: where that is the command
+//!     line of 1Password, which only ClaudeDo itself may start, the task is
+//!     stopped (engine.rs, `watch_family`). A program file of the same size
+//!     as that command line is read once, to compare the two
 //!   - every key press for Claude in one place only (keys.rs): text, a key
 //!     combination or a login out of the vault, pressed by Windows PowerShell
 //!     running engine/keys.ps1 (SendKeys of the .NET Framework), started for
@@ -35,12 +53,18 @@
 //!   - before Claude looks at the screen or acts on it, it asks Windows which
 //!     window is in front: its class, its size and the name of its program,
 //!     nothing of what is in it. Where that is 1Password or its Windows Hello
-//!     prompt, the call does not run (guard.rs). Before a login is typed it
-//!     also asks for the title of that window (field.rs). Where the login is
-//!     tied to another program or window, nothing is typed
+//!     prompt, no key is pressed (guard.rs). Since 0.5.1 it also asks,
+//!     before a mouse step, which window is at that place and which windows
+//!     are on the screens (shown or not, how large, and of which program):
+//!     no mouse step on a window of 1Password. A look is not refused for
+//!     1Password (since 0.5.2; 0.5.1 gave no look while a window of it
+//!     showed, and that is gone). Before a login is typed it also asks for
+//!     the title of the window in front (field.rs). Where the login is tied
+//!     to another program or window, nothing is typed
 //!   - only once the user connects 1Password in the vault's window: the
 //!     command line tool of 1Password, op.exe, started by this program
-//!     without a console window, to list the accounts and the names of the
+//!     without a console window, in a job object of its own (since 0.5.1), to
+//!     list the accounts and the names of the
 //!     logins and, at the moment one of those logins is typed, to fetch that
 //!     one field. 1Password asks the user with Windows Hello before it
 //!     answers. When the user asks for it, winget installs that tool, in a
@@ -74,6 +98,10 @@
 //!     (voice.rs)
 //! It installs no hook, reads no other program's memory and makes no network
 //! connection of its own: the talking to Claude is done by Claude Code.
+//!
+//! When something inside this program goes wrong for good (a panic), it
+//! writes where to the log and lets go of the keys and mouse buttons that
+//! were still held down, before it ends (`gave_up`, since 0.5.1).
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -87,9 +115,13 @@ mod log;
 mod onepass;
 mod policy;
 mod store;
+// who and what ClaudeDo starts: Windows and the Mac each have their own
+#[cfg_attr(not(windows), path = "trust_mac.rs")]
+mod trust;
 mod vault;
 mod veil;
 mod voice;
+mod ocr;
 mod watch;
 
 #[cfg(windows)]
@@ -468,11 +500,20 @@ fn save_settings(app: AppHandle, shared: State<'_, Shared>, settings: Settings) 
     if next.auto_send != current.auto_send {
         log::line(&format!("settings: sending a message as soon as it is written down after talking is now {}", if next.auto_send { "on" } else { "off" }));
     }
-    shared.store.save_settings(&next)?;
-    if let Ok(mut held) = shared.settings.lock() {
+    if next.turbo != current.turbo {
+        log::line(&format!("settings: turbo, claude code's fast mode paid from extra usage, is now {}", if next.turbo { "on" } else { "off" }));
+    }
+    {
+        // Written down and taken into memory in one go, with the settings
+        // closed: nothing looks at the file in between and takes it for
+        // changed by something else (`settings_back`).
+        let mut held = shared.settings.lock().map_err(|_| "The settings could not be read.".to_string())?;
+        // where the window stands may have been written down since these were read
+        next.window = held.window;
+        shared.store.save_settings(&next)?;
         *held = next.clone();
     }
-    if next.model != current.model || next.effort != current.effort || next.tools != current.tools || next.ahead != current.ahead || next.watch != current.watch || next.rules != current.rules {
+    if next.model != current.model || next.effort != current.effort || next.tools != current.tools || next.ahead != current.ahead || next.watch != current.watch || next.turbo != current.turbo || next.rules != current.rules {
         // Claude's side that stands ready was told the old settings
         shared.engine.cool("the settings changed");
     }
@@ -847,9 +888,36 @@ pub(crate) fn finish(app: &AppHandle, tag: &Arc<AtomicBool>, note: Option<&str>)
     if let (Some(id), Some(text)) = (&chat, note) {
         let _ = say(app, &shared.store, id, Item::note(text));
     }
+    settings_back(app, chat.as_deref());
     emit_state(app, &now);
     emit(app, json!({ "type": "chats" }));
     on_main(app, dress);
+}
+
+/// What the chat says when a task left ClaudeDo's settings file changed.
+const SETTINGS_PUT_BACK: &str = "ClaudeDo's settings file was changed while Claude worked, and not by ClaudeDo. ClaudeDo put its own settings back. Read what Claude did in this task.";
+
+/// A task is over, by itself or by the stop. Nothing of ClaudeDo's writes the
+/// settings file while Claude works, so a file that now says something else
+/// than the settings in memory was changed by something else, the task for
+/// one. ClaudeDo writes its own back and says so in the chat (since 0.5.1,
+/// store.rs). The settings a task ran with are the ones in memory all along:
+/// what a task writes in that file never counts in this run.
+fn settings_back(app: &AppHandle, chat: Option<&str>) {
+    let shared = app.state::<Shared>();
+    // The settings in memory stay closed while the file is looked at: what is
+    // in memory is then what ClaudeDo itself last saved, and nothing of
+    // ClaudeDo's own is half way through saving.
+    let put_back = match shared.settings.lock() {
+        Ok(held) => shared.store.put_back(&held),
+        Err(_) => return,
+    };
+    if put_back {
+        log::line("settings: the file was changed while claude worked, and not by claudedo. claudedo's own were written back");
+        if let Some(id) = chat {
+            let _ = say(app, &shared.store, id, Item::note(SETTINGS_PUT_BACK));
+        }
+    }
 }
 
 /// The emergency stop: the Esc key while Claude works. Whatever runs for
@@ -876,13 +944,14 @@ pub(crate) fn stop(app: &AppHandle, why: Option<&str>) {
     };
     shared.store.set_locked(true);
     log::line(&format!("stop: the run was stopped after step {step}, {released} held keys let go"));
-    if let Some(id) = chat {
+    if let Some(id) = &chat {
         let mut text = if step > 0 { format!("Stopped after step {step}.") } else { "Stopped before the first step.".to_string() };
         if let Some(why) = why {
             text = format!("{why} {text}");
         }
-        let _ = say(app, &shared.store, &id, Item::note(&text));
+        let _ = say(app, &shared.store, id, Item::note(&text));
     }
+    settings_back(app, chat.as_deref());
     emit_state(app, &now);
     emit(app, json!({ "type": "chats" }));
     on_main(app, surface);
@@ -1501,6 +1570,10 @@ struct Info {
     mic_key_taken: bool,
     /// "Start with Windows" went off without ClaudeDo's doing (`Shared`).
     autostart_dropped: bool,
+    /// What the look at the start found: was the settings file changed by
+    /// something other than ClaudeDo (store.rs, since 0.5.1)? "no",
+    /// "restored" or "unchecked".
+    settings_outside: store::Outside,
 }
 
 #[tauri::command]
@@ -1511,6 +1584,7 @@ fn app_info(app: AppHandle, shared: State<'_, Shared>) -> Info {
         hotkey_taken: !hotkeys::registered(),
         mic_key_taken: !hotkeys::mic_registered(),
         autostart_dropped: shared.autostart_dropped.load(Ordering::Relaxed),
+        settings_outside: shared.store.outside(),
     }
 }
 
@@ -1534,6 +1608,8 @@ fn quit(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         remember_bounds(app, &win);
     }
+    // the settings file is left as ClaudeDo itself has it
+    settings_back(app, None);
     log::line("claudedo quits");
     hotkeys::stop();
     app.exit(0);
@@ -1644,7 +1720,33 @@ where
     }
 }
 
+/// A part of this program gave up (a panic). The program ends right after
+/// this, and with it everything that works for Claude: Windows ends what is
+/// in the job object. Before that, the log gets a line that says where it
+/// happened, and keys and mouse buttons that a process of Claude's still held
+/// down are let go (since 0.5.1; before, the program was gone without a word
+/// and a key could stay down). Of what went wrong only a sentence that is
+/// written out in this program itself goes to the log: one that was put
+/// together at that moment could hold something of a chat.
+fn gave_up(panic: &std::panic::PanicHookInfo) {
+    let place = panic.location().map(|at| format!("{}:{}", at.file(), at.line())).unwrap_or_else(|| "an unknown place".to_string());
+    let said = panic.payload().downcast_ref::<&'static str>().map(|said| format!(": {said}")).unwrap_or_default();
+    log::line(&format!("crash: claudedo gave up at {place}{said}"));
+    let released = keys::let_go();
+    log::line(&format!("crash: {released} held keys let go, claudedo ends"));
+}
+
 fn main() {
+    // Before anything else, while this is the only thread: what makes the
+    // window or Node.js load code for whoever set it goes out of this
+    // program's own environment (trust.rs). The window, the helper and
+    // everything they start get the environment without it.
+    let cleaned = trust::clean_start();
+    let before = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic| {
+        gave_up(panic);
+        before(panic);
+    }));
     let app = tauri::Builder::default()
         // the windowing library then does not ask Windows for raw keyboard and mouse input
         .device_event_filter(tauri::DeviceEventFilter::Always)
@@ -1701,7 +1803,7 @@ fn main() {
                 hide(window.app_handle());
             }
         })
-        .setup(|app| {
+        .setup(move |app| {
             // like the tray program it is on Windows: no icon in the Dock and
             // no place in the application switcher, only the one in the menu bar
             #[cfg(target_os = "macos")]
@@ -1722,6 +1824,11 @@ fn main() {
                 let (accessibility, screen) = permissions::ask();
                 log::line(&format!("macos: accessibility {}, screen recording {}", if accessibility { "allowed" } else { "asked for" }, if screen { "allowed" } else { "asked for" }));
             });
+            if !cleaned.is_empty() {
+                // names only, a few of them, never what they held
+                let names: Vec<String> = cleaned.iter().take(12).map(|name| name.chars().take(60).collect()).collect();
+                log::line(&format!("start: {} variables of the environment that load code were left out or put back as the PC has them: {}", cleaned.len(), names.join(" ")));
+            }
 
             let mut settings = store.settings();
             if settings.renewed() {
@@ -1770,6 +1877,10 @@ fn main() {
                 up: AtomicBool::new(false),
                 autostart_dropped: AtomicBool::new(dropped),
             });
+
+            // who signed what ClaudeDo starts, looked at once and away from the window
+            let ahead = handle.clone();
+            std::thread::spawn(move || engine::look_over(&ahead));
 
             build_window(&handle, bounds)?;
             if let Err(e) = build_tray(&handle) {

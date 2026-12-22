@@ -133,10 +133,10 @@ const LONGEST_PASSWORD: usize = 256;
 /// A wrong vault password costs this much time, on top of the work of the key.
 const WRONG: Duration = Duration::from_millis(if cfg!(test) { 0 } else { 1000 });
 
-/// How long the script holds on between its word and its first key. The last
-/// look at the window has to be over, and the script ended where it says no,
-/// with room to spare before that time is up (keys.rs, `room`).
-const HOLD_MS: u32 = 200;
+/// How long the script waits between ClaudeDo's go and its first key. The
+/// last look at the window comes before that go (keys.rs, `Gate`), so the
+/// login follows it at once.
+const HOLD_MS: u32 = 0;
 
 // ---------------------------------------------------------------- what the vault file holds
 
@@ -720,6 +720,25 @@ fn seal(plain: &[u8], mark: &[u8]) -> Result<String, String> {
 fn open(sealed: &str, mark: &[u8]) -> Result<Opened, String> {
     let bytes = unhex(sealed).ok_or(UNREADABLE)?;
     paper::open(&bytes, mark).map(Opened).ok_or_else(|| NOT_OPENED.to_string())
+}
+
+/// Random numbers from Windows itself, for a mark that must not be guessed
+/// (engine.rs, `new_mark`).
+pub(crate) fn random_bytes(bytes: &mut [u8]) -> Result<(), String> {
+    random(bytes)
+}
+
+/// Seal something of ClaudeDo's own that is no login: its record of what it
+/// last saved (store.rs, since 0.5.1). Under the Windows account of the user,
+/// like a login in a vault without a password; `mark` says what it is.
+pub(crate) fn seal_own(plain: &[u8], mark: &[u8]) -> Result<String, String> {
+    seal(plain, mark)
+}
+
+/// Open what `seal_own` sealed. None: it does not open under this account
+/// and with this mark.
+pub(crate) fn open_own(sealed: &str, mark: &[u8]) -> Option<Vec<u8>> {
+    open(sealed, mark).ok().map(|opened| opened.0.clone())
 }
 
 /// What is mixed into a seal: the mark of this vault and, when the vault has
@@ -1384,7 +1403,8 @@ fn with_user_match(line: &str) -> String {
 /// and lets a longer word be a letter or two off. A login that has every word
 /// wins; when none has, the ones with the most of them are given. Never more
 /// than `MOST_TOLD`. `note`: a sentence that goes behind it.
-pub fn say_logins(logins: &[Told], search: &str, note: Option<&str>) -> String {
+/// A search as it is told back, the words it looks for, and those run together.
+fn search_words(search: &str) -> (String, Vec<String>, String) {
     let search: String = search.chars().map(|c| if c.is_control() || c == '"' { ' ' } else { c }).collect();
     let search: String = search.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(60).collect();
     let mut words: Vec<String> = Vec::new();
@@ -1398,6 +1418,27 @@ pub fn say_logins(logins: &[Told], search: &str, note: Option<&str>) -> String {
         words.retain(|word| !FILLERS.contains(&word.as_str()));
     }
     let phrase = words.concat();
+    (search, words, phrase)
+}
+
+/// Does this search find a login that has every one of its words, each as
+/// a word, the start of one or a part of the text, and not only a letter or
+/// two off? A search without words finds them all. Since 0.5.0 the 1Password
+/// logins of a run are kept, and asked again of 1Password once when no login
+/// of the vault and none of those kept has all the words of a search: a
+/// login that matches only part of it, or only nearly, does not stand in the
+/// way of one added since.
+pub fn finds_all(logins: &[Told], search: &str) -> bool {
+    let (_, words, _) = search_words(search);
+    words.is_empty()
+        || logins.iter().any(|login| {
+            let (name, user, keys) = (Hay::of(&login.name), Hay::of(&login.user), Hay::of(&login.keys));
+            words.iter().all(|word| name.has(word).max(user.has(word)).max(keys.has(word)) >= 2)
+        })
+}
+
+pub fn say_logins(logins: &[Told], search: &str, note: Option<&str>) -> String {
+    let (search, words, phrase) = search_words(search);
     let said = if logins.is_empty() {
         "The vault holds no login you can use. Only the user can add one, in ClaudeDo's vault.".to_string()
     } else if words.is_empty() && logins.len() > MOST_TOLD {
@@ -1814,12 +1855,13 @@ impl Vault {
     /// is started to press the keys, and once more at the last moment before
     /// its first key (keys.rs, `Gate`): starting that process takes a few
     /// tenths of a second, and in that time the keyboard can have gone
-    /// somewhere else.
-    pub fn type_login(&self, name: &str, field: &str, enter: bool, hands: &keys::Hands) -> Result<String, String> {
+    /// somewhere else. `expect`: the window, by its number, that was in
+    /// front when the login was asked for; it has to be the one in front.
+    pub fn type_login(&self, name: &str, field: &str, enter: bool, hands: &keys::Hands, expect: Option<isize>) -> Result<String, String> {
         let password = is_password(field)?;
         let record = self.fetch(name)?;
         let login = Typable { name: record.name(), user: record.user(), secret: record.secret(), rule: record.rule(), enter: record.enter() };
-        let out = type_out(&login, password, enter, hands, "vault")?;
+        let out = type_out(&login, password, enter, hands, "vault", expect)?;
         if password {
             self.note_use(record.id(), out.program.as_deref());
         }
@@ -1862,10 +1904,22 @@ pub(crate) fn is_password(field: &str) -> Result<bool, String> {
     }
 }
 
+/// What Claude reads when another window came to the front between the
+/// moment it asked for a login and the moment it would be typed: 1Password
+/// may have asked the user to approve with Windows Hello in between, and
+/// Windows does not always give the keyboard back to the same window.
+pub(crate) const OTHER_WINDOW: &str = "Nothing was typed: another window came to the front after you asked for the login (1Password may have asked the user to approve it first). Look at the screen, put the keyboard back in the right field and call type_login once more.";
+
 /// The first look at where the keyboard is: may this login be typed there?
-/// A no is a sentence for Claude, and a line in the log under `keeper`.
-pub(crate) fn may_type(rule: &Rule, keeper: &str) -> Result<Sight, String> {
+/// `expect`: the window, by its number, that was in front when Claude asked
+/// for the login; another one in front now is a no as well. A no is a
+/// sentence for Claude, and a line in the log under `keeper`.
+pub(crate) fn may_type(rule: &Rule, keeper: &str, expect: Option<isize>) -> Result<Sight, String> {
     let sight = field::look();
+    if expect.is_some_and(|number| number != sight.number) {
+        log::line(&format!("{keeper}: nothing typed, another window came to the front after the login was asked for"));
+        return Err(OTHER_WINDOW.into());
+    }
     field::decide(rule, &sight).map(|()| sight).map_err(|no| {
         log::line(&format!("{keeper}: nothing typed, {}", no.said()));
         refusal(&no, rule)
@@ -1874,11 +1928,12 @@ pub(crate) fn may_type(rule: &Rule, keeper: &str) -> Result<Sight, String> {
 
 /// Type the user name or the password of `login` into the field that has the
 /// keyboard, with the two looks `Vault::type_login` describes. `keeper` is
-/// the word the log names the keeper of the login by.
-pub(crate) fn type_out(login: &Typable, password: bool, enter: bool, hands: &keys::Hands, keeper: &str) -> Result<Out, String> {
+/// the word the log names the keeper of the login by; `expect` as for
+/// `may_type`.
+pub(crate) fn type_out(login: &Typable, password: bool, enter: bool, hands: &keys::Hands, keeper: &str, expect: Option<isize>) -> Result<Out, String> {
     let what = if password { "password" } else { "user name" };
     let rule = login.rule;
-    let sight = may_type(&rule, keeper)?;
+    let sight = may_type(&rule, keeper, expect)?;
     let number = sight.number;
     let pass = || {
         let again = field::look();
@@ -1898,10 +1953,6 @@ pub(crate) fn type_out(login: &Typable, password: bool, enter: bool, hands: &key
         Typed::Withheld => {
             log::line(&format!("{keeper}: nothing typed, the keyboard had moved just before the first key"));
             Err("Nothing was typed: in the moment before the first key the keyboard was no longer in the window this login belongs to. Look at the screen, put the keyboard back in the right field and call type_login once more.".into())
-        }
-        Typed::HeldUp => {
-            log::line(&format!("{keeper}: nothing typed, claudedo was held up just before the first key"));
-            Err("Nothing was typed: this PC was too busy for a moment, so ClaudeDo could not take its last look in time. Look at the screen and call type_login once more.".into())
         }
         Typed::Refused(_) => Err(format!("The keys could not be sent to the end. A part of the {what} may have been typed: look at the field before you do anything else.")),
         Typed::Failed(why) => Err(why),
@@ -2359,8 +2410,8 @@ mod tests {
         assert_eq!(typed("password", "lab", true, true), "The password of \"lab\" went out, key by key, to the field that has the keyboard, and Enter after it.");
         let own = typed("password", "lab", false, true);
         assert!(own.contains("ClaudeDo pressed Enter after it") && own.contains("Do not press Enter again"));
-        // the look at the window has to be over well before the first key
-        assert!(Duration::from_millis(50) <= keys::room(HOLD_MS));
+        // the login follows the last look at once: that look comes before the go
+        assert_eq!(HOLD_MS, 0);
     }
 
     /// Asks Windows to seal and open a value, so it only runs when asked for
@@ -2495,6 +2546,24 @@ mod tests {
 
     fn told(names: &[&str]) -> Vec<Told> {
         names.iter().map(|name| Told { name: name.to_string(), line: listed(name, "", ""), keys: String::new(), user: String::new() }).collect()
+    }
+
+    #[test]
+    fn a_search_finds_something_or_nothing() {
+        let logins = told(&["vcenter", "topnotes"]);
+        assert!(finds_all(&logins, "top"));
+        assert!(finds_all(&logins, "  VCENTER "));
+        assert!(finds_all(&logins, ""));
+        assert!(!finds_all(&logins, "mail"));
+        assert!(!finds_all(&[], "top"));
+        // part of the words is not enough: 1Password is asked again for a login added since
+        assert!(!finds_all(&logins, "topnotes acceptance"));
+        assert!(finds_all(&told(&["topnotes acceptance", "vcenter"]), "topnotes acceptance"));
+        // nearly is not enough either: a login named that way may have been added since
+        assert!(!finds_all(&told(&["topnotes acceptance"]), "topnotes acceptanse"));
+        assert!(say_logins(&told(&["topnotes acceptance"]), "topnotes acceptanse", None).contains("topnotes acceptance"));
+        // the same words as say_logins: what it lists, this finds
+        assert!(say_logins(&logins, "mail", None).starts_with("No login matches"));
     }
 
     #[test]

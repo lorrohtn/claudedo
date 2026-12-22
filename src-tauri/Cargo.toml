@@ -1,6 +1,6 @@
 [package]
 name = "claudedo"
-version = "0.4.13"
+version = "0.5.2"
 description = "A small Claude window that opens with a shortcut and can work on this PC on command"
 authors = ["ClaudeDo contributors"]
 edition = "2021"
@@ -31,19 +31,37 @@ security-framework = "3"
 chacha20poly1305 = "0.10"
 libc = "0.2"
 tauri-plugin-global-shortcut = "2"
+# the text recognition of macOS, for read_text and a wait for a text (ocr.rs)
+foreign-types-shared = "0.3"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSArray", "NSDictionary", "NSString"] }
 
 [target.'cfg(windows)'.dependencies.windows]
 version = "0.62"
 features = [
+  # the OCR of Windows, for read_text and a wait for a text (ocr.rs, since 0.5.0)
+  "Foundation",
+  "Globalization",
+  "Graphics_Imaging",
+  "Media_Ocr",
+  "Storage_Streams",
   "Win32_Foundation",
   "Win32_Graphics_Dwm",
   "Win32_Graphics_Gdi",
   "Win32_Security",
   "Win32_Security_Cryptography",
+  # who signed a program ClaudeDo is about to start (trust.rs, since 0.5.1)
+  "Win32_Security_Cryptography_Catalog",
+  "Win32_Security_Cryptography_Sip",
+  "Win32_Security_WinTrust",
+  # what the PC itself sets for every user, next to what this user set (trust.rs)
+  "Win32_System_Environment",
   "Win32_System_JobObjects",
   "Win32_System_Registry",
   "Win32_System_SystemInformation",
   "Win32_System_Threading",
+  "Win32_System_WinRT",
+  "Win32_UI_HiDpi",
   "Win32_UI_Input_KeyboardAndMouse",
   "Win32_UI_Shell",
   "Win32_UI_WindowsAndMessaging",

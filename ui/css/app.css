@@ -266,6 +266,11 @@ ol.md__list { list-style: decimal; }
 /* where a link goes: shown, not followed */
 .md__url { color: var(--dim); }
 
+/* Above the oldest lines in the window, while the chat holds more from before.
+   Those come in by themselves when the reader scrolls up to it. */
+.earlier { align-self: center; padding: 2px 10px; border-radius: 6px; color: var(--dim); font-size: 12px; line-height: 18px; cursor: pointer; transition: background-color var(--ease), color var(--ease); }
+.earlier:hover, .earlier:focus-visible { background: var(--panel); color: var(--text); }
+
 .note { color: var(--dim); font-size: 12px; line-height: 18px; }
 .note--bad { color: var(--stop); }
 

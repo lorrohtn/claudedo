@@ -127,6 +127,9 @@ const ENGINE_WAIT = 120_000;
 /** The engine's name in the log: Windows-MCP on Windows, ClaudeDo's own mac-mcp on a Mac. */
 const ENGINE_NAME = process.platform === 'win32' ? 'windows-mcp' : 'mac-mcp';
 
+/** The system whose text recognition reads the screen, as Claude is told of it. */
+const SYSTEM = process.platform === 'darwin' ? 'macOS' : 'Windows';
+
 /** What press_keys says it takes. A Mac holds cmd like any other key, and cmd on its own is Spotlight. */
 const PRESS_KEYS =
   process.platform === 'darwin'
@@ -153,8 +156,8 @@ async function run(job) {
   }
   const { query, tool, createSdkMcpServer } = sdk;
 
-  // ClaudeDo's own tools: the vault, the keyboard and the wait. All five only
-  // pass a request on. The logins are in ClaudeDo, and so are the pressing of
+  // ClaudeDo's own tools: the vault, the keyboard, the wait and reading the
+  // text on the screen. All six only pass a request on. The logins are in ClaudeDo, and so are the pressing of
   // keys and the waiting; what comes back here is a sentence, never a login.
   const said = (reply) => ({ content: [{ type: 'text', text: String(reply?.message ?? '') }], isError: reply?.ok !== true });
   const own = createSdkMcpServer({
@@ -207,22 +210,81 @@ async function run(job) {
       // ended. It is not marked as read-only on purpose: Claude Code then runs
       // it by itself and in the order Claude gave, so a look that comes in the
       // same message is taken after the wait.
+      // A text to wait for only with the user's switch on: with it off,
+      // ClaudeDo does not watch the screen during a wait (engine.rs, `wait`).
       tool(
         'wait',
-        'Wait for something that takes long: a logon, a program that starts, a page that loads, a command that runs on. ClaudeDo does the waiting and tells you how long it took and how it ended.',
+        job.watch === false
+          ? 'Wait for something that takes long: a logon, a program that starts, a page that loads, a command that runs on. ClaudeDo does the waiting, for exactly the seconds you give.'
+          : 'Wait for something that takes long: a logon, a program that starts, a page that loads, a command that runs on. ClaudeDo does the waiting and tells you how long it took and how it ended. With until_text the wait ends the moment that text is on the screen, read by ' + SYSTEM + ' itself.',
         {
           seconds: z.number().min(0.5).max(60).describe('The longest the wait may take, in seconds: from 0.5 to 60'),
+          ...(job.watch === false
+            ? {}
+            : {
+                until_text: z
+                  .string()
+                  .max(80)
+                  .nullish()
+                  .describe('A short text that shows the thing is done, such as Done, Completed, Ready or the prompt that comes back: one that is not on the screen yet, and never one you typed yourself. Where a word can also be the end of a longer one, give the word before it too, such as Status: Connected. The wait ends as soon as it is on the screen once more than before your last action.'),
+              }),
         },
         async (args) => said(await ask({ type: 'wait', seconds: args.seconds })),
         { annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false } },
       ),
+      // Read the text on the screen with the text recognition of Windows, on
+      // this PC (since 0.5.0). The reading is done by ClaudeDo; what comes
+      // back here is the text.
+      tool(
+        'read_text',
+        'Read the text in the window in front, or in one part of the screen, with the text recognition of ' + SYSTEM + ' on this computer. Quicker than a Screenshot for reading what a command printed, a message, a status or an error. It does not show where things are or which field has the keyboard: for that, take a Screenshot.',
+        {
+          region: z
+            .array(z.number())
+            .length(4)
+            .nullish()
+            .describe('Only this part of the screen: [left, top, right, bottom], in the coordinates a click uses. Left out: the window in front.'),
+        },
+        async (args) => said(await ask({ type: 'read', region: Array.isArray(args?.region) ? args.region : null })),
+        { annotations: { readOnlyHint: true, openWorldHint: false } },
+      ),
     ],
   });
+
+  // Which message of Claude a call came in: the id of that message, by the
+  // id of the call. ClaudeDo skips the steps that act on the PC after a step
+  // of a message that failed or was refused (since 0.5.0), and types a login
+  // only in a message after the look. The message itself comes in below, in
+  // the same breath as the first of its calls: the gate waits for it, up to
+  // two seconds, and no longer than it takes to arrive. A call whose message
+  // is not known goes without, and the log says so. Where that happens three
+  // times in a row, the next calls wait only a moment, so a task does not
+  // slow down when the messages stop coming in; a login always waits the two
+  // seconds, and ClaudeDo itself is stricter with a login it cannot place: it
+  // is told how long this waited, and counts from the moment this began.
+  const batchOf = new Map();
+  let unplaced = 0;
+  const messageOf = async (use, login) => {
+    const until = Date.now() + (login || unplaced < 3 ? 2000 : 50);
+    for (let turn = 0; !batchOf.has(use) && Date.now() < until; turn += 1) {
+      await new Promise((resolve) => setTimeout(resolve, turn === 0 ? 0 : 5));
+    }
+    const batch = batchOf.get(use) ?? null;
+    unplaced = batch === null ? unplaced + 1 : 0;
+    return batch;
+  };
 
   // Every call Claude makes comes here first. ClaudeDo says yes or no; a
   // call it does not answer for does not happen.
   const gate = async (input, toolUseId) => {
-    const reply = await ask({ type: 'gate', tool: input.tool_name, input: input.tool_input ?? {}, use: toolUseId ?? input.tool_use_id ?? '' });
+    const use = toolUseId ?? input.tool_use_id ?? '';
+    const login = input.tool_name === 'mcp__claudedo__type_login';
+    const began = Date.now();
+    const batch = await messageOf(use, login);
+    if (batch === null) {
+      note(login ? 'the message a login came in was not known in time' : 'the message a call came in was not known in time');
+    }
+    const reply = await ask({ type: 'gate', tool: input.tool_name, input: input.tool_input ?? {}, use, batch, waited: Math.max(0, Date.now() - began) });
     if (reply.allow === true) {
       return {};
     }
@@ -307,6 +369,12 @@ async function run(job) {
     },
     // nothing of the conversation is written to disk on Claude Code's side
     persistSession: false,
+    // The task goes to Claude as it is written (since 0.5.1): an @ with a
+    // path in it is not turned into the contents of that file, and a first
+    // line that starts with / is not taken for a command of Claude Code. The
+    // task holds what was said earlier in the chat, and Claude may have
+    // quoted that from the screen: it is not all typed by the user.
+    verbatimPrompts: true,
     maxTurns: 500,
     env,
     stderr: fromClaudeCode,
@@ -318,10 +386,28 @@ async function run(job) {
   if (['low', 'medium', 'high'].includes(job.effort)) {
     options.effort = job.effort;
   }
+  // Turbo, the user's switch (since 0.5.0, off unless switched on): the same
+  // model answers faster, in Claude Code's fast mode. It is paid from the
+  // extra usage of the user's Claude account, not from the subscription, and
+  // only works where that account allows it. Whether it is on shows in the log.
+  if (job.turbo === true) {
+    options.settings = { fastMode: true };
+    // A second guard. ClaudeDo turns off Claude Code's nonessential traffic
+    // (above), and with it the check whether the account allows fast mode.
+    // The Claude Code that comes with the SDK takes fast mode from these
+    // settings without that check; a version that does make it would take
+    // the missing answer as no without this. Where the account does not
+    // allow fast mode, the server still says so, and the log shows the reason.
+    env.CLAUDE_CODE_SKIP_FAST_MODE_NETWORK_ERRORS = '1';
+  }
+  const fast = (message) => (message.fast_mode_state ? `, fast mode ${message.fast_mode_state}${message.fast_mode_disabled_reason ? ` (${message.fast_mode_disabled_reason})` : ''}` : '');
 
   let failure = null;
   let ended = false;
   let over = false;
+  /** Claude's answers in this task (one per message id) and the tool calls in them: numbers for the log. */
+  const answers = new Set();
+  let calls = 0;
 
   // Claude gets the task only once the engine is there. Claude Code starts its
   // servers on the side, and a task that is handed over before Windows-MCP is
@@ -392,7 +478,7 @@ async function run(job) {
         note(
           `claude code ${message.claude_code_version ?? '?'}, model ${message.model ?? '?'}, key source ${message.apiKeySource ?? '?'}, mode ${message.permissionMode ?? '?'}, ` +
             `${tools.length} tools, of claude code's own ${builtIn.length ? builtIn.slice(0, 8).join(' ') : 'none'}, ` +
-            `servers ${servers.map((server) => `${server.name}=${server.status}`).join(' ')}`,
+            `servers ${servers.map((server) => `${server.name}=${server.status}`).join(' ')}${fast(message)}`,
         );
         const windows = servers.find((server) => server.name === 'windows');
         if (windows?.status === 'failed') {
@@ -411,15 +497,27 @@ async function run(job) {
           failure = { code: String(message.error), message: said };
           continue;
         }
+        if (message.message?.id) {
+          answers.add(message.message.id);
+        }
         for (const block of message.message?.content ?? []) {
           if (block.type === 'text' && block.text?.trim()) {
             send({ type: 'text', text: block.text });
+          } else if (block.type === 'tool_use') {
+            calls += 1;
+            if (block.id && message.message?.id) {
+              batchOf.set(block.id, message.message.id);
+            }
           }
         }
       } else if (message.type === 'result') {
         ended = true;
         const refused = (message.permission_denials ?? []).length;
-        note(`result ${message.subtype}, ${message.num_turns ?? '?'} turns, ${refused} refused`);
+        note(`result ${message.subtype}, ${message.num_turns ?? '?'} turns, ${refused} refused${fast(message)}`);
+        // How often Claude was asked for an answer, and how many steps it put
+        // in each: since 0.5.0 it may put steps it can predict in one message.
+        const per = answers.size ? Math.round((calls / answers.size) * 10) / 10 : 0;
+        note(`rounds: ${answers.size} answers from claude, ${calls} tool calls, ${per} per answer`);
         // Where the time went and how much was read and written, in numbers
         // only: nothing of what was said.
         const seconds = (ms) => (Number.isFinite(ms) ? `${Math.round(ms / 100) / 10} s` : '?');

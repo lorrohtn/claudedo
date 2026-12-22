@@ -1,4 +1,5 @@
 import { h, keyName } from '../dom.js';
+import { askTwice } from '../confirm.js';
 import { spoken, spokenChoices } from '../voice.js';
 import { hexOf, toWheel, fromWheel } from '../themes.js';
 
@@ -81,9 +82,15 @@ const RULES_EXAMPLE = 'Keep your answers short.\nAsk me before you close a windo
 const ABOUT_RULES = 'Claude gets these with every task, after ClaudeDo\'s own rules: how you want it to work and to answer. '
   + 'They cannot switch on what is off under Claude may. Used from your next message on.';
 const ABOUT_WATCH = 'While Claude waits for something that takes long, such as a logon or a page that loads, ClaudeDo watches the screen '
-  + 'and ends the wait as soon as the screen has changed and stands still again. '
-  + 'For that it takes small, coarse pictures of the screen Claude works on. They stay in memory, are never saved or sent, and are gone when the task ends. '
-  + 'Off: no pictures, and a wait takes as long as Claude asked for.';
+  + 'and ends the wait as soon as the screen has changed and stands still again, or as soon as the text Claude waits for is there. '
+  + 'After a click or a key press, Claude looks as soon as the screen has answered. '
+  + 'For that it takes pictures of the window Claude works on. They stay in memory, are never saved or sent, and are gone when the task ends. '
+  + 'Off: a wait takes as long as Claude asked for, Claude cannot wait for a text, and a look waits a fixed moment. '
+  + 'Only when Claude asks to read the text on the screen is it copied once, as for a Screenshot.';
+const ABOUT_TURBO = 'Claude answers faster: the same model, in the fast mode of Claude Code. '
+  + 'It is paid from the extra usage of your Claude account, apart from your subscription: roughly a dollar for a typical task, several for a long one. '
+  + 'It only works when extra usage is on for your account and your organisation allows fast mode; otherwise Claude runs at its normal speed. '
+  + 'Used from your next message on.';
 const ABOUT_TALKING = 'The microphone button next to Send, or the microphone key under Keys, writes down what you say, so you can talk instead of type. '
   + 'What you say appears in grey while you talk, and turns white when you are done. '
   + `ClaudeDo does that on this ${MAC ? 'Mac' : 'PC'}: the microphone is open only while you record, and the sound is never saved or sent. `
@@ -354,7 +361,7 @@ export function settingsView(ctx) {
       h('div.actions', null,
         h('button.btn', { type: 'button', 'data-key': 'vault', onclick: () => ctx.open('vault') }, 'Open the vault'),
         linked ? null : h('button.btn', { type: 'button', 'data-key': 'onepass', disabled: busy || !vault, onclick: () => ctx.open('vault', { connect: true }) }, 'Connect 1Password')),
-      h('p.hint', null, 'Claude only ever gets the names of your logins. ClaudeDo types a user name or a password itself, and neither goes to Claude or into a chat.'));
+      h('p.hint', null, 'ClaudeDo gives Claude the names of your logins, never what is in them: it types a user name or a password itself, and neither goes into a chat. ClaudeDo does not look at the field it types in. What can be read on the screen after that, Claude sees: a user name nearly always, a password in any field that shows what is typed.'));
   }
 
   // ---------------------------------------------------------------- the stop
@@ -462,6 +469,13 @@ export function settingsView(ctx) {
   let flipping = false;   // the switch is on its way to the program
   const startupProblem = h('p.hint.hint--bad', { role: 'alert' });
 
+  /** The button that takes the line of another program out of Windows' start-up list. */
+  function clearStartup(still) {
+    const button = askTwice({ label: 'Remove that line', question: 'Remove it for good?', run: () => setAutostart(false), disabled: still });
+    button.dataset.key = 'autostart-clear';
+    return button;
+  }
+
   function paintStartup() {
     const on = Boolean(autostart?.on);
     // not switched off while a flip is on its way: that would take the keyboard away from it
@@ -480,8 +494,8 @@ export function settingsView(ctx) {
         h('p.hint.hint--bad.path', null, MAC
           ? `macOS now starts something else under ClaudeDo's name when you log in: ${autostart.elsewhere}`
           : `Windows now starts something else under ClaudeDo's name when you sign in: ${autostart.elsewhere}`),
-        h('div.actions', null,
-          h('button.btn', { type: 'button', disabled: still, 'data-key': 'autostart-clear', onclick: () => setAutostart(false) }, MAC ? 'Remove it' : 'Remove that line')),
+        // it takes a line out of the system's own start-up list: two clicks, like everything that cannot be undone
+        h('div.actions', null, clearStartup(still)),
       ] : null,
       startupProblem,
       h('p.hint', null, START_WITH_WINDOWS),
@@ -680,7 +694,7 @@ export function settingsView(ctx) {
     // The model, and how hard it thinks, are picked where a message is typed
     // (composer.js), and since 0.4.3 no longer here as well.
     const watch = settings.watch !== false;
-    fill(groups.waiting, 'Waiting',
+    fill(groups.waiting, 'Speed',
       h('button.switch', {
         type: 'button',
         role: 'switch',
@@ -689,7 +703,16 @@ export function settingsView(ctx) {
         'data-key': 'watch',
         onclick: () => save({ watch: !watch }),
       }, 'End a wait when the screen is ready', h('span.switch__track', { 'aria-hidden': 'true' })),
-      h('p.hint', null, ABOUT_WATCH));
+      h('p.hint', null, ABOUT_WATCH),
+      h('button.switch', {
+        type: 'button',
+        role: 'switch',
+        disabled: busy,
+        'aria-checked': String(Boolean(settings.turbo)),
+        'data-key': 'turbo',
+        onclick: () => save({ turbo: !settings.turbo }),
+      }, 'Turbo: faster answers, paid', h('span.switch__track', { 'aria-hidden': 'true' })),
+      h('p.hint', null, ABOUT_TURBO));
     paintColour();
     fill(groups.background, 'Background',
       choice('Background', ctx.field.scenes.map((name) => [name, capital(name)]), settings.background, (background) => {
