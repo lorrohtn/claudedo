@@ -21,7 +21,22 @@
 //!
 //! A thread of its own registers the keys and waits for those messages; a
 //! registered key belongs to the thread that asked for it.
+//!
+//! What ClaudeDo's own code asks of that thread ("take the Esc key", "give
+//! it back", "let go of it while Claude presses Esc itself") waits in a row
+//! inside this program (`Order`, `ORDERS`), and the one message that is
+//! posted to the thread only says that something waits (since 0.5.1). Up to
+//! 0.5.0 each question was a message of its own, and the thread did what
+//! such a message said whoever had posted it: another program on this PC
+//! could make ClaudeDo let go of the Esc key in the middle of a task, and
+//! nothing noticed. Now a message from outside asks for nothing, a message
+//! to quit that ClaudeDo did not ask for itself is not obeyed, and before
+//! every step of a task the thread is asked whether the Esc key is still the
+//! stop (`stop_holds`): no answer or a no ends the task. What this does not
+//! see: a program that takes the key away from every program on this PC, with
+//! a keyboard hook of its own.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::Mutex;
@@ -34,7 +49,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetMessageW, KillTimer, PeekMessageW, PostThreadMessageW, SetTimer, MSG, PM_NOREMOVE, WM_APP, WM_HOTKEY, WM_QUIT, WM_TIMER, WM_USER,
+    GetMessageW, KillTimer, PeekMessageW, PostThreadMessageW, SetTimer, MSG, PM_NOREMOVE, WM_APP, WM_HOTKEY, WM_TIMER, WM_USER,
 };
 
 use crate::log;
@@ -45,27 +60,48 @@ const ID_STOP_SHIFT: i32 = 3;
 const ID_MIC: i32 = 4;
 const VK_ESCAPE: u32 = 0x1B;
 
-/// "Somebody picked another shortcut: it is waiting in WANTED."
-const WM_REBIND: u32 = WM_APP + 7;
-/// "A run starts: take the Esc key." Answered through REPLY.
-const WM_ARM: u32 = WM_APP + 8;
-/// "The run is over: give the Esc key back."
-const WM_DISARM: u32 = WM_APP + 9;
-/// "Claude presses Esc itself: let go of the key for this many milliseconds." Answered through REPLY.
-const WM_PAUSE: u32 = WM_APP + 10;
-/// "Claude's own key press is done: take the Esc key back now."
-const WM_RESUME: u32 = WM_APP + 11;
-/// "Claude presses the shortcut's own key: let go of the shortcut, for this
-/// many milliseconds at the most." Answered through REPLY.
-const WM_LEND: u32 = WM_APP + 12;
-/// "That press is done, or the run is over: take the shortcut back."
-const WM_RETURN: u32 = WM_APP + 13;
-/// "Somebody picked another microphone key, or none: it is waiting in MIC_WANTED."
-const WM_MIC_REBIND: u32 = WM_APP + 14;
-/// "A run starts: let go of the microphone key."
-const WM_MIC_OFF: u32 = WM_APP + 15;
-/// "The run is over: take the microphone key back."
-const WM_MIC_ON: u32 = WM_APP + 16;
+/// "Something waits in ORDERS." The one message ClaudeDo's own code posts to
+/// the shortcut thread. It carries nothing: what is asked waits inside this
+/// program, where no other program can put anything.
+const WM_LOOK: u32 = WM_APP + 7;
+
+/// What ClaudeDo's own code asks of the shortcut thread.
+enum Order {
+    /// Somebody picked another shortcut.
+    Rebind(Combo, SyncSender<bool>),
+    /// A run starts, or the user tests the key: take the Esc key.
+    Arm(SyncSender<bool>),
+    /// The run is over: give the Esc key back.
+    Disarm,
+    /// Claude presses Esc itself: let go of the key, for this long at the most.
+    Pause(Duration, SyncSender<bool>),
+    /// Claude's own key press is done: take the Esc key back now.
+    Resume,
+    /// Claude presses the shortcut's own key: let go of the shortcut, for
+    /// `LENT_AT_MOST` at the most.
+    Lend(SyncSender<bool>),
+    /// That press is done, or the run is over: take the shortcut back.
+    Return,
+    /// Somebody picked another microphone key, or none.
+    MicRebind(Option<Combo>, SyncSender<bool>),
+    /// A run starts: let go of the microphone key.
+    MicOff,
+    /// The run is over: take the microphone key back.
+    MicOn,
+    /// "Is the Esc key the stop right now?"
+    Holds(SyncSender<bool>),
+    /// ClaudeDo quits: give the keys back.
+    Quit,
+}
+
+/// What waits for the shortcut thread, the oldest first.
+static ORDERS: Mutex<VecDeque<Order>> = Mutex::new(VecDeque::new());
+
+/// The next thing ClaudeDo's own code asked for, when there is one. The row
+/// is not held while that is done.
+fn next_order() -> Option<Order> {
+    ORDERS.lock().ok().and_then(|mut waiting| waiting.pop_front())
+}
 
 /// What the settings say when a combination cannot be the shortcut.
 pub const NOT_A_HOTKEY: &str = "That cannot be the hotkey: use Ctrl, Alt or Win together with a key, or one of Home, End, Insert, Page Up and Page Down on its own.";
@@ -76,6 +112,9 @@ pub const SAME_KEYS: &str = "The microphone key and the hotkey cannot be the sam
 
 /// How long the shortcut stays let go for one press of Claude's, at the most.
 const LENT_AT_MOST: Duration = Duration::from_secs(30);
+/// How long the Esc key stays let go for Claude's own press of it, at the
+/// most, whatever is asked for.
+const PAUSED_AT_MOST: Duration = Duration::from_secs(5);
 
 /// A combination of keys: the modifiers and the key itself, as Windows counts them.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -172,21 +211,14 @@ static THREAD: AtomicU32 = AtomicU32::new(0);
 static REGISTERED: AtomicBool = AtomicBool::new(false);
 /// The shortcut Windows has given out to ClaudeDo, packed. 0: none.
 static HELD: AtomicU32 = AtomicU32::new(0);
-/// Another shortcut somebody asked for, and where the answer has to go.
-static WANTED: Mutex<Option<(Combo, SyncSender<bool>)>> = Mutex::new(None);
 /// Windows has given the microphone key out to ClaudeDo, or will when a run is over.
 static MIC_REGISTERED: AtomicBool = AtomicBool::new(false);
-/// Another microphone key somebody asked for (None: no key at all), and where the answer has to go.
-static MIC_WANTED: Mutex<Option<(Option<Combo>, SyncSender<bool>)>> = Mutex::new(None);
 
 /// Who the Esc key is listened for: nobody, a run, or the user's own test.
 const FREE: u8 = 0;
 const FOR_RUN: u8 = 1;
 const FOR_TEST: u8 = 2;
 static ESC_OWNER: AtomicU8 = AtomicU8::new(FREE);
-/// One question to the shortcut thread at a time, and where its answer goes.
-static ASKING: Mutex<()> = Mutex::new(());
-static REPLY: Mutex<Option<SyncSender<bool>>> = Mutex::new(None);
 /// Set while the user tests the Esc key: the next Esc is reported here and stops nothing.
 static TEST: Mutex<Option<SyncSender<()>>> = Mutex::new(None);
 
@@ -321,12 +353,6 @@ impl StopKey {
     }
 }
 
-fn answer(ok: bool) {
-    if let Some(waiting) = REPLY.lock().ok().and_then(|mut slot| slot.take()) {
-        let _ = waiting.send(ok);
-    }
-}
-
 /// Register the shortcut and the microphone key, and wait for Windows to say
 /// a key was pressed, until ClaudeDo quits.
 pub fn start(app: AppHandle, first: Option<Combo>, first_mic: Option<Combo>) {
@@ -358,46 +384,44 @@ pub fn start(app: AppHandle, first: Option<Combo>, first_mic: Option<Combo>) {
             MIC_REGISTERED.store(false, Ordering::SeqCst);
             log::line("hotkeys: windows did not give out the microphone key, another program has it. the microphone button still works");
         }
-        // 0 means "quit", below 0 that something is wrong with the queue
-        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+        // ClaudeDo itself asked this thread to end
+        let mut quit = false;
+        let mut strays = 0u32;
+        let mut errors = 0u32;
+        'listen: loop {
+            let got = GetMessageW(&mut msg, None, 0, 0).0;
+            if got == 0 {
+                // A message to quit. ClaudeDo's own way to end this thread is
+                // an order, so this one came from outside: the keys stay.
+                strays += 1;
+                if strays == 1 {
+                    log::line("hotkeys: a message to quit reached the shortcut thread from outside claudedo, it was not obeyed");
+                }
+                continue;
+            }
+            if got < 0 {
+                // something is wrong with the queue: a few tries, then this thread ends
+                errors += 1;
+                if errors > 40 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+            errors = 0;
             match msg.message {
+                // Windows only says a key was pressed while that key is
+                // ClaudeDo's: the same message at another moment is not from Windows
                 WM_HOTKEY if msg.wParam.0 == ID_TOGGLE as usize => {
-                    let handle = app.clone();
-                    let _ = app.run_on_main_thread(move || crate::toggle(&handle));
-                }
-                WM_HOTKEY if msg.wParam.0 == ID_MIC as usize => {
-                    let handle = app.clone();
-                    let _ = app.run_on_main_thread(move || crate::mic_key(&handle));
-                }
-                WM_MIC_OFF => {
-                    mic.release();
-                    mic.lent = true;
-                }
-                WM_MIC_ON => {
-                    mic.lent = false;
-                    if !mic.claim() {
-                        mic.combo = None;
-                        MIC_REGISTERED.store(false, Ordering::SeqCst);
-                        log::line("hotkeys: the microphone key could not be taken back, another program has it now. the microphone button still works");
+                    if have.is_some() && !lent.on {
+                        let handle = app.clone();
+                        let _ = app.run_on_main_thread(move || crate::toggle(&handle));
                     }
                 }
-                WM_MIC_REBIND => {
-                    let wanted = MIC_WANTED.lock().ok().and_then(|mut slot| slot.take());
-                    if let Some((combo, reply)) = wanted {
-                        let before = mic.combo;
-                        mic.release();
-                        mic.combo = combo;
-                        let ok = mic.claim();
-                        if !ok {
-                            // the new one is taken: the old one goes back on
-                            mic.combo = before;
-                            if !mic.claim() {
-                                mic.combo = None;
-                            }
-                        }
-                        // the key the settings keep is ClaudeDo's, or there is none
-                        MIC_REGISTERED.store(ok || before.is_none() || mic.combo.is_some(), Ordering::SeqCst);
-                        let _ = reply.send(ok);
+                WM_HOTKEY if msg.wParam.0 == ID_MIC as usize => {
+                    if mic.held {
+                        let handle = app.clone();
+                        let _ = app.run_on_main_thread(move || crate::mic_key(&handle));
                     }
                 }
                 WM_HOTKEY if msg.wParam.0 == ID_STOP as usize || msg.wParam.0 == ID_STOP_SHIFT as usize => {
@@ -413,60 +437,104 @@ pub fn start(app: AppHandle, first: Option<Combo>, first_mic: Option<Combo>) {
                         crate::stop(&app, None);
                     }
                 }
-                WM_ARM => {
-                    esc.wanted = esc.claim();
-                    answer(esc.wanted);
-                }
-                WM_DISARM => {
-                    esc.wanted = false;
-                    esc.stop_clock();
-                    esc.release();
-                }
-                WM_PAUSE => {
-                    if esc.wanted && esc.held {
-                        esc.stop_clock();
-                        esc.release();
-                        esc.timer = SetTimer(None, 0, msg.wParam.0 as u32, None);
-                        if esc.timer == 0 {
-                            // no clock, no pause: Esc stays the stop
-                            esc.claim();
-                        }
-                    }
-                    answer(true);
-                }
-                WM_RESUME => esc.take_back(&app),
                 WM_TIMER if esc.timer != 0 && msg.wParam.0 == esc.timer => esc.take_back(&app),
-                WM_LEND => {
-                    // Claude presses the shortcut's own key: until that is
-                    // done the key goes to the program Claude works in
-                    if !lent.on && have.is_some() {
-                        let _ = UnregisterHotKey(None, ID_TOGGLE);
-                        lent.on = true;
-                        lent.clock = SetTimer(None, 0, msg.wParam.0 as u32, None);
-                    }
-                    answer(true);
-                }
-                WM_RETURN => shortcut_back(&mut lent, &mut have),
                 WM_TIMER if lent.clock != 0 && msg.wParam.0 == lent.clock => shortcut_back(&mut lent, &mut have),
-                WM_REBIND => {
-                    // a shortcut that is let go for a moment is taken back first
-                    shortcut_back(&mut lent, &mut have);
-                    let wanted = WANTED.lock().ok().and_then(|mut slot| slot.take());
-                    if let Some((combo, reply)) = wanted {
-                        let before = have.take();
-                        if before.is_some() {
-                            let _ = UnregisterHotKey(None, ID_TOGGLE);
-                        }
-                        let ok = register(combo);
-                        if ok {
-                            have = Some(combo);
-                        } else if let Some(old) = before {
-                            // the new one is taken: the old one goes back on
-                            if register(old) {
-                                have = Some(old);
+                // Something waits, or so the message says: whatever ClaudeDo's
+                // own code asked for is done, in the order it was asked. A
+                // message from outside finds nothing here that it put there.
+                WM_LOOK => {
+                    while let Some(order) = next_order() {
+                        match order {
+                            Order::MicOff => {
+                                mic.release();
+                                mic.lent = true;
+                            }
+                            Order::MicOn => {
+                                mic.lent = false;
+                                if !mic.claim() {
+                                    mic.combo = None;
+                                    MIC_REGISTERED.store(false, Ordering::SeqCst);
+                                    log::line("hotkeys: the microphone key could not be taken back, another program has it now. the microphone button still works");
+                                }
+                            }
+                            Order::MicRebind(combo, reply) => {
+                                let before = mic.combo;
+                                mic.release();
+                                mic.combo = combo;
+                                let ok = mic.claim();
+                                if !ok {
+                                    // the new one is taken: the old one goes back on
+                                    mic.combo = before;
+                                    if !mic.claim() {
+                                        mic.combo = None;
+                                    }
+                                }
+                                // the key the settings keep is ClaudeDo's, or there is none
+                                MIC_REGISTERED.store(ok || before.is_none() || mic.combo.is_some(), Ordering::SeqCst);
+                                let _ = reply.send(ok);
+                            }
+                            Order::Arm(reply) => {
+                                esc.wanted = esc.claim();
+                                let _ = reply.send(esc.wanted);
+                            }
+                            Order::Disarm => {
+                                esc.wanted = false;
+                                esc.stop_clock();
+                                esc.release();
+                            }
+                            Order::Pause(at_most, reply) => {
+                                if esc.wanted && esc.held {
+                                    esc.stop_clock();
+                                    esc.release();
+                                    esc.timer = SetTimer(None, 0, at_most.min(PAUSED_AT_MOST).as_millis() as u32, None);
+                                    if esc.timer == 0 {
+                                        // no clock, no pause: Esc stays the stop
+                                        esc.claim();
+                                    }
+                                }
+                                let _ = reply.send(true);
+                            }
+                            Order::Resume => esc.take_back(&app),
+                            Order::Lend(reply) => {
+                                // Claude presses the shortcut's own key: until that is
+                                // done the key goes to the program Claude works in
+                                if !lent.on && have.is_some() {
+                                    let _ = UnregisterHotKey(None, ID_TOGGLE);
+                                    lent.on = true;
+                                    lent.clock = SetTimer(None, 0, LENT_AT_MOST.as_millis() as u32, None);
+                                }
+                                let _ = reply.send(true);
+                            }
+                            Order::Return => shortcut_back(&mut lent, &mut have),
+                            Order::Rebind(combo, reply) => {
+                                // a shortcut that is let go for a moment is taken back first
+                                shortcut_back(&mut lent, &mut have);
+                                let before = have.take();
+                                if before.is_some() {
+                                    let _ = UnregisterHotKey(None, ID_TOGGLE);
+                                }
+                                let ok = register(combo);
+                                if ok {
+                                    have = Some(combo);
+                                } else if let Some(old) = before {
+                                    // the new one is taken: the old one goes back on
+                                    if register(old) {
+                                        have = Some(old);
+                                    }
+                                }
+                                let _ = reply.send(ok);
+                            }
+                            // Esc is the stop while Windows has given it out, and
+                            // for the moment it is let go for Claude's own press,
+                            // with the clock running that takes it back
+                            Order::Holds(reply) => {
+                                let _ = reply.send(esc.wanted && (esc.held || esc.timer != 0));
+                            }
+                            Order::Quit => {
+                                quit = true;
+                                break 'listen;
                             }
                         }
-                        let _ = reply.send(ok);
                     }
                 }
                 _ => {}
@@ -482,25 +550,46 @@ pub fn start(app: AppHandle, first: Option<Combo>, first_mic: Option<Combo>) {
         if have.take().is_some() && !lent.on {
             let _ = UnregisterHotKey(None, ID_TOGGLE);
         }
+        if !quit {
+            // This thread ends without ClaudeDo having asked for it: nothing
+            // listens for the Esc key any more, so a run does not go on.
+            log::line("hotkeys: the shortcut thread ended by itself, the keys are given back");
+            if ESC_OWNER.load(Ordering::SeqCst) == FOR_RUN {
+                crate::stop(&app, Some("ClaudeDo could no longer listen for the Esc key, so it stopped Claude."));
+            }
+        }
     });
 }
 
-/// Tell the shortcut thread something. Never waits, so it is safe from that thread itself.
-fn post(message: u32, value: usize) -> bool {
+/// Tell the shortcut thread something. Never waits, so it is safe from that
+/// thread itself. What is asked waits inside this program; the message only
+/// says that something waits.
+fn post(order: Order) -> bool {
     let thread = THREAD.load(Ordering::SeqCst);
-    thread != 0 && unsafe { PostThreadMessageW(thread, message, WPARAM(value), LPARAM(0)).is_ok() }
+    if thread == 0 {
+        return false;
+    }
+    match ORDERS.lock() {
+        Ok(mut waiting) => waiting.push_back(order),
+        Err(_) => return false,
+    }
+    unsafe { PostThreadMessageW(thread, WM_LOOK, WPARAM(0), LPARAM(0)).is_ok() }
 }
 
 /// Ask the shortcut thread something and wait for its yes or no. Not for the
-/// shortcut thread itself: it would wait for its own answer.
-fn ask(message: u32, value: usize) -> bool {
-    let Ok(_one) = ASKING.lock() else { return false };
+/// shortcut thread itself: it would wait for its own answer. No answer in
+/// two seconds is a no.
+fn ask(order: impl FnOnce(SyncSender<bool>) -> Order) -> bool {
     let (reply, result) = sync_channel(1);
-    match REPLY.lock() {
-        Ok(mut slot) => *slot = Some(reply),
-        Err(_) => return false,
-    }
-    post(message, value) && result.recv_timeout(Duration::from_secs(2)).unwrap_or(false)
+    post(order(reply)) && result.recv_timeout(Duration::from_secs(2)).unwrap_or(false)
+}
+
+/// Is the Esc key the stop right now? The thread that holds the key says so
+/// itself. Asked before every step of a run (engine.rs, `gate`, since
+/// 0.5.1): a no, or no answer because that thread is gone or stuck, ends the
+/// run. Not for the shortcut thread itself.
+pub fn stop_holds() -> bool {
+    ESC_OWNER.load(Ordering::SeqCst) == FOR_RUN && ask(Order::Holds)
 }
 
 /// A run starts: Esc becomes the stop. Says no when the key cannot be had, and
@@ -509,12 +598,12 @@ pub fn arm_stop() -> Result<(), String> {
     if ESC_OWNER.compare_exchange(FREE, FOR_RUN, Ordering::SeqCst, Ordering::SeqCst).is_err() {
         return Err("The Esc key is being tested. Try again in a moment.".into());
     }
-    if ask(WM_ARM, 0) {
+    if ask(Order::Arm) {
         // and the microphone key is an ordinary key until the run is over
-        post(WM_MIC_OFF, 0);
+        post(Order::MicOff);
         return Ok(());
     }
-    post(WM_DISARM, 0);
+    post(Order::Disarm);
     ESC_OWNER.store(FREE, Ordering::SeqCst);
     Err("Another program holds the Esc key, so Claude could not be stopped. Claude does not start without its stop.".into())
 }
@@ -523,8 +612,8 @@ pub fn arm_stop() -> Result<(), String> {
 /// ClaudeDo's again. Never waits.
 pub fn disarm_stop() {
     if ESC_OWNER.load(Ordering::SeqCst) == FOR_RUN {
-        post(WM_DISARM, 0);
-        post(WM_MIC_ON, 0);
+        post(Order::Disarm);
+        post(Order::MicOn);
         ESC_OWNER.store(FREE, Ordering::SeqCst);
     }
 }
@@ -534,14 +623,14 @@ pub fn disarm_stop() {
 /// key until `resume_stop`, and for `at_most` at the longest.
 pub fn pause_stop(at_most: Duration) {
     if ESC_OWNER.load(Ordering::SeqCst) == FOR_RUN {
-        ask(WM_PAUSE, at_most.as_millis() as usize);
+        ask(|reply| Order::Pause(at_most, reply));
     }
 }
 
 /// Claude's own key press is done. Never waits.
 pub fn resume_stop() {
     if ESC_OWNER.load(Ordering::SeqCst) == FOR_RUN {
-        post(WM_RESUME, 0);
+        post(Order::Resume);
     }
 }
 
@@ -557,13 +646,13 @@ pub fn is_shortcut(keys: &str) -> bool {
 /// shortcut until `return_shortcut`, and for `LENT_AT_MOST` at the longest.
 /// Waits until the key is let go. Not for the shortcut thread itself.
 pub fn lend_shortcut() {
-    ask(WM_LEND, LENT_AT_MOST.as_millis() as usize);
+    ask(Order::Lend);
 }
 
 /// That press is done, or the run is over: the shortcut is ClaudeDo's again.
 /// Does nothing when it was not let go. Never waits.
 pub fn return_shortcut() {
-    post(WM_RETURN, 0);
+    post(Order::Return);
 }
 
 /// Listen for Esc for a while without a run, so the user can find out whether
@@ -577,7 +666,7 @@ pub fn test_stop(wait: Duration) -> Result<bool, String> {
     if let Ok(mut slot) = TEST.lock() {
         *slot = Some(heard);
     }
-    let outcome = if ask(WM_ARM, 0) {
+    let outcome = if ask(Order::Arm) {
         Ok(result.recv_timeout(wait).is_ok())
     } else {
         Err("Another program holds the Esc key, so ClaudeDo cannot listen for it.".to_string())
@@ -585,7 +674,7 @@ pub fn test_stop(wait: Duration) -> Result<bool, String> {
     if let Ok(mut slot) = TEST.lock() {
         *slot = None;
     }
-    post(WM_DISARM, 0);
+    post(Order::Disarm);
     ESC_OWNER.store(FREE, Ordering::SeqCst);
     outcome
 }
@@ -598,11 +687,7 @@ pub fn rebind(text: &str) -> Result<(), String> {
         return Err("The hotkey is not being listened for. Restart ClaudeDo.".into());
     }
     let (reply, result) = sync_channel(1);
-    match WANTED.lock() {
-        Ok(mut slot) => *slot = Some((combo, reply)),
-        Err(_) => return Err("The hotkey could not be changed. Restart ClaudeDo.".into()),
-    }
-    if !post(WM_REBIND, 0) {
+    if !post(Order::Rebind(combo, reply)) {
         return Err("The hotkey could not be changed. Restart ClaudeDo.".into());
     }
     match result.recv_timeout(Duration::from_secs(2)) {
@@ -620,11 +705,7 @@ pub fn rebind_mic(text: &str) -> Result<(), String> {
         return Err("The microphone key is not being listened for. Restart ClaudeDo.".into());
     }
     let (reply, result) = sync_channel(1);
-    match MIC_WANTED.lock() {
-        Ok(mut slot) => *slot = Some((combo, reply)),
-        Err(_) => return Err("The microphone key could not be changed. Restart ClaudeDo.".into()),
-    }
-    if !post(WM_MIC_REBIND, 0) {
+    if !post(Order::MicRebind(combo, reply)) {
         return Err("The microphone key could not be changed. Restart ClaudeDo.".into());
     }
     match result.recv_timeout(Duration::from_secs(2)) {
@@ -641,7 +722,7 @@ pub fn same_keys(a: &str, b: &str) -> bool {
 
 /// ClaudeDo quits: give the keys back.
 pub fn stop() {
-    post(WM_QUIT, 0);
+    post(Order::Quit);
 }
 
 #[cfg(test)]
@@ -723,6 +804,29 @@ mod tests {
         for key in ["Home", "End", "Insert", "Page Up", "Page Down"] {
             assert!(NOT_A_MIC_KEY.contains(key), "{key}");
         }
+    }
+
+    #[test]
+    fn what_is_asked_of_the_shortcut_thread_waits_inside_this_program() {
+        // no thread listens in a test: nothing is posted, nothing waits, and every question is a no
+        assert_eq!(THREAD.load(Ordering::SeqCst), 0);
+        assert!(!post(Order::Disarm) && !ask(Order::Arm) && !ask(Order::Holds));
+        assert!(next_order().is_none());
+        // without a run the Esc key is not the stop, whoever asks
+        assert!(!stop_holds());
+        // what waits is done in the order it was asked
+        let (reply, _result) = sync_channel(1);
+        if let Ok(mut waiting) = ORDERS.lock() {
+            waiting.push_back(Order::Pause(Duration::from_secs(60), reply));
+            waiting.push_back(Order::Resume);
+            waiting.push_back(Order::Quit);
+        }
+        assert!(matches!(next_order(), Some(Order::Pause(at_most, _)) if at_most.min(PAUSED_AT_MOST) == PAUSED_AT_MOST));
+        assert!(matches!(next_order(), Some(Order::Resume)));
+        assert!(matches!(next_order(), Some(Order::Quit)));
+        assert!(next_order().is_none());
+        // the one message that is posted says nothing of what is asked
+        assert_eq!(WM_LOOK, WM_APP + 7);
     }
 
     #[test]

@@ -18,14 +18,23 @@
 //!
 //! How op.exe is started, every time:
 //!   - only from the places 1Password's installers put it, never looked up
-//!     by name on the path
+//!     by name on the path. The copy in the PC's own folder of programs,
+//!     where only an administrator can write, goes first (since 0.5.1)
+//!   - only when Windows says the file is signed by the maker of 1Password.
+//!     That is asked before every start, of the file as it is at that
+//!     moment, and from that look until op.exe runs the file is held, so no
+//!     program can change it in between (since 0.5.1, trust.rs)
 //!   - by this program itself, never through a shell: 1Password ties the
 //!     user's answer to the program that starts op.exe
 //!   - without a console window and without input
 //!   - without any of op.exe's own variables from this program's
 //!     environment: a token in there would send it to another account
-//!   - for a login that is typed: inside the fence of the run, so that the
-//!     Esc key ends it with everything else
+//!   - inside a fence of its own, so that it ends with ClaudeDo whatever
+//!     happens; for a login that is typed the Esc key ends it within a few
+//!     hundredths of a second. Up to 0.5.0 it stood inside the fence of the
+//!     run. Since 0.5.1 every op.exe in there is one Claude's side started
+//!     itself, and ClaudeDo ends the task when it finds one (`is_cli`;
+//!     engine.rs, `watch_family`)
 //!   - with a time limit, and a second apart at the least
 //!
 //! Nothing of what op.exe prints is written to the log or kept on disk, and
@@ -51,6 +60,7 @@ use serde::{Deserialize, Serialize};
 use crate::field::Rule;
 use crate::keys;
 use crate::log;
+use crate::trust;
 use crate::vault::{self, Opened, Typable};
 
 /// The word the log names 1Password by.
@@ -150,15 +160,21 @@ pub fn is_id(text: &str) -> bool {
 // ---------------------------------------------------------------- finding op.exe
 
 /// Where 1Password's installers put op.exe, under these two folders: the
-/// user's own programs (winget's folder in %LOCALAPPDATA%) and the PC's
-/// (%ProgramFiles%). Never the path.
+/// PC's programs (%ProgramFiles%), where only an administrator can write, and
+/// the user's own (winget's folder in %LOCALAPPDATA%). The PC's come first
+/// since 0.5.1: before, a copy in the user's own folder went ahead of the one
+/// an administrator installed. Never the path.
 fn find_in(local: Option<&Path>, programs: Option<&Path>) -> Option<PathBuf> {
-    let mut places = Vec::new();
-    if let Some(local) = local {
-        places.push(local.join("Microsoft").join("WinGet").join("Packages"));
+    // where 1Password's own guide has it unpacked by hand
+    if let Some(by_hand) = programs.map(|programs| programs.join("1Password CLI").join("op.exe")).filter(|op| op.is_file()) {
+        return Some(by_hand);
     }
+    let mut places = Vec::new();
     if let Some(programs) = programs {
         places.push(programs.join("WinGet").join("Packages"));
+    }
+    if let Some(local) = local {
+        places.push(local.join("Microsoft").join("WinGet").join("Packages"));
     }
     // winget's folder for a package is its name and the source it came from
     let prefix = format!("{PACKAGE}_").to_lowercase();
@@ -175,16 +191,53 @@ fn find_in(local: Option<&Path>, programs: Option<&Path>) -> Option<PathBuf> {
             return Some(op);
         }
     }
-    // where 1Password's own guide has it unpacked by hand
-    let by_hand = programs?.join("1Password CLI").join("op.exe");
-    by_hand.is_file().then_some(by_hand)
+    None
 }
 
 /// op.exe on this PC, when it is there.
 pub fn cli() -> Option<PathBuf> {
     let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
-    let programs = std::env::var_os("ProgramFiles").map(PathBuf::from);
-    find_in(local.as_deref(), programs.as_deref())
+    // the PC's own folder of programs, not what a variable says it is
+    let programs = trust::program_files();
+    find_in(local.as_deref(), Some(&programs))
+}
+
+/// Is this program called the way the command line of 1Password is?
+fn named_like_cli(program: &Path) -> bool {
+    program.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.eq_ignore_ascii_case("op.exe") || name.eq_ignore_ascii_case("op"))
+}
+
+/// The largest file that is compared byte for byte. op.exe is a few tens of megabytes.
+const MOST_COMPARED: u64 = 256 * 1024 * 1024;
+
+/// Do these two files hold the same, byte for byte? Files of different
+/// sizes are not read at all.
+fn same_file(one: &Path, other: &Path) -> bool {
+    let (Ok(first), Ok(second)) = (std::fs::metadata(one), std::fs::metadata(other)) else { return false };
+    if first.len() != second.len() || first.len() == 0 || first.len() > MOST_COMPARED {
+        return false;
+    }
+    let (Ok(mut first), Ok(mut second)) = (std::fs::File::open(one), std::fs::File::open(other)) else { return false };
+    let (mut here, mut there) = (vec![0u8; 64 * 1024], vec![0u8; 64 * 1024]);
+    loop {
+        let Ok(count) = first.read(&mut here) else { return false };
+        if count == 0 {
+            // the other one has to end here as well
+            return matches!(second.read(&mut there), Ok(0));
+        }
+        if second.read_exact(&mut there[..count]).is_err() || here[..count] != there[..count] {
+            return false;
+        }
+    }
+}
+
+/// Is this program the command line of 1Password: by its name, or because
+/// it is a copy of the one on this PC under another name? Asked of a program
+/// that runs on Claude's side (engine.rs, `watch_family`, since 0.5.1).
+/// Nothing is started and nothing of 1Password's is opened: a name is
+/// compared, and where the sizes are the same, two files.
+pub fn is_cli(program: &Path) -> bool {
+    named_like_cli(program) || cli().is_some_and(|op| same_file(program, &op))
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -207,6 +260,9 @@ pub enum Trouble {
     NoCli,
     /// op.exe could not be started, or not put under the Esc stop.
     NoStart,
+    /// The op.exe on this PC is not signed by the maker of 1Password, or
+    /// could not be held against change. It is not started (since 0.5.1).
+    Unsigned,
     /// The emergency stop came.
     Stopped,
     /// No answer within the time limit.
@@ -231,6 +287,7 @@ impl Trouble {
         match self {
             Trouble::NoCli => "the 1password cli is not on this pc",
             Trouble::NoStart => "the 1password cli could not be started",
+            Trouble::Unsigned => "the 1password cli on this pc is not signed by 1password's maker, so it was not started",
             Trouble::Stopped => "stopped",
             Trouble::TooLong => "1password did not answer in time",
             Trouble::Dismissed => "the approval in 1password was dismissed",
@@ -247,6 +304,7 @@ impl Trouble {
         match self {
             Trouble::NoCli => "The 1Password CLI is not on this PC. Install it in step 1.",
             Trouble::NoStart => "ClaudeDo could not start the 1Password CLI.",
+            Trouble::Unsigned => "ClaudeDo did not start the 1Password CLI: the file op.exe on this PC is not signed by AgileBits, the maker of 1Password, or another program was changing it. Install the 1Password CLI again from 1Password's website or with winget.",
             Trouble::Stopped => "Stopped.",
             Trouble::TooLong => "1Password did not answer in time. Look for a Windows Hello prompt behind other windows, and try again.",
             Trouble::Dismissed => "1Password was not approved: the Windows Hello prompt was dismissed. Try again and approve it.",
@@ -268,6 +326,7 @@ impl Trouble {
             Trouble::Busy => "Nothing was typed: 1Password was busy for a moment. Call type_login once more.",
             Trouble::Gone => "Nothing was typed: 1Password no longer has this login, or it has no user name or password in it. Call list_logins to see the names as they are now; do not guess.",
             Trouble::NoCli | Trouble::NoStart | Trouble::NotLinked => "Nothing was typed: ClaudeDo cannot reach the user's 1Password now. 1Password may be closed, or its link with ClaudeDo is off. Do not try to open 1Password yourself: say in your report that the user has to open it or connect it again in ClaudeDo's vault.",
+            Trouble::Unsigned => "Nothing was typed: ClaudeDo did not start the 1Password command line tool on this PC, because that file is not signed by the maker of 1Password. Do not look for another way and do not try to repair it: stop where the task needs the login, and say in your report that the user has to install the 1Password CLI again.",
             Trouble::Odd | Trouble::Other => "Nothing was typed: 1Password did not give ClaudeDo this login. Do not look for another way: say so in your report.",
         }
         .to_string()
@@ -278,7 +337,7 @@ impl Trouble {
         match self {
             Trouble::Dismissed => "the user did not approve ClaudeDo in 1Password.",
             Trouble::TooLong => "1Password did not answer in time.",
-            Trouble::NoCli | Trouble::NoStart | Trouble::NotLinked => "ClaudeDo cannot reach 1Password now.",
+            Trouble::NoCli | Trouble::NoStart | Trouble::Unsigned | Trouble::NotLinked => "ClaudeDo cannot reach 1Password now.",
             _ => "1Password could not give them now.",
         }
     }
@@ -377,7 +436,21 @@ fn run(args: &[&str], hands: Option<&keys::Hands>, limit: Duration, most: usize)
     if !alive() {
         return Err(Trouble::Stopped);
     }
+    // This is the program that fetches a login. Before every start Windows
+    // is asked who signed the file as it is at this moment, and from that
+    // look until op.exe runs the file is held: no program can write in it or
+    // put another in its place in between (since 0.5.1, trust.rs).
+    let Some(held) = trust::hold(&op) else {
+        log::line(&format!("{KEEPER}: op.exe could not be held against change, so it was not started"));
+        return Err(Trouble::Unsigned);
+    };
+    if trust::signed_by_now(&op, &trust::ONEPASSWORD, "the 1Password CLI").is_err() {
+        // (the log does not say where the file is: that names the user's own folder)
+        log::line(&format!("{KEEPER}: op.exe is not signed by 1password's maker, so it was not started"));
+        return Err(Trouble::Unsigned);
+    }
     let result = start(&op, args, hands, &alive, limit, most);
+    drop(held);
     *turn = Some(Instant::now());
     result
 }
@@ -387,11 +460,15 @@ fn start(op: &Path, args: &[&str], hands: Option<&keys::Hands>, alive: &dyn Fn()
     command.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).creation_flags(CREATE_NO_WINDOW);
     scrub(&mut command, std::env::vars_os().map(|(name, _)| name));
     let mut child = command.spawn().map_err(|_| Trouble::NoStart)?;
-    if let Some(hands) = hands {
-        if !(hands.fence)(&child) {
-            end(&mut child);
-            return Err(if alive() { Trouble::NoStart } else { Trouble::Stopped });
-        }
+    // A fence of its own (since 0.5.1): op.exe ends with ClaudeDo, whatever
+    // happens. Up to 0.5.0 it stood inside the fence of the run, next to
+    // Claude's side. Now every op.exe in there is one Claude's side started
+    // itself, and that ends the task (engine.rs, `watch_family`). The stop
+    // ends this one through `alive`, a few hundredths of a second later.
+    let apart = crate::engine::apart(&child);
+    if hands.is_some() && (apart.is_none() || !alive()) {
+        end(&mut child);
+        return Err(if alive() { Trouble::NoStart } else { Trouble::Stopped });
     }
     let out = child.stdout.take();
     let complaint = child.stderr.take();
@@ -741,9 +818,12 @@ pub fn left_out(trouble: Trouble) -> String {
 /// Type the user name or the password of a login of the linked account. The
 /// window in front is looked at before anything is asked of 1Password, and
 /// twice more around the first key (vault.rs, `type_out`): 1Password's
-/// Windows Hello prompt may have taken the keyboard in between. What comes
-/// back is a sentence for Claude.
-pub fn type_login(account: &str, named: &Named, field_name: &str, enter: bool, hands: &keys::Hands) -> Result<String, String> {
+/// Windows Hello prompt may have taken the keyboard in between. `expect`:
+/// the window, by its number, that was in front when Claude asked for the
+/// login. Windows does not always give the keyboard back to it after that
+/// prompt, and a login is only typed into that same window. What comes back
+/// is a sentence for Claude.
+pub fn type_login(account: &str, named: &Named, field_name: &str, enter: bool, hands: &keys::Hands, expect: Option<isize>) -> Result<String, String> {
     let password = vault::is_password(field_name)?;
     // a password on its own has no user name: 1Password is not even asked
     if !password && named.item.password_only {
@@ -751,7 +831,7 @@ pub fn type_login(account: &str, named: &Named, field_name: &str, enter: bool, h
         return Err(NO_USER.into());
     }
     let rule = named.rule();
-    vault::may_type(&rule, KEEPER)?;
+    vault::may_type(&rule, KEEPER, expect)?;
     let mut opened = field(account, &named.item, password, hands).map_err(|trouble| {
         log::line(&format!("{KEEPER}: nothing typed, {}", trouble.said()));
         trouble.for_claude()
@@ -761,7 +841,7 @@ pub fn type_login(account: &str, named: &Named, field_name: &str, enter: bool, h
         trouble.for_claude()
     })?;
     let login = Typable { name: &named.name, user: if password { "" } else { text }, secret: if password { text } else { "" }, rule, enter: named.enter };
-    vault::type_out(&login, password, enter, hands, KEEPER).map(|out| out.said)
+    vault::type_out(&login, password, enter, hands, KEEPER, expect).map(|out| out.said)
 }
 
 // ---------------------------------------------------------------- setting it up
@@ -895,6 +975,34 @@ pub fn rows(items: &[Item], own_names: &[String], link: &Link) -> Vec<Row> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_command_line_is_known_by_its_name_or_as_a_copy() {
+        for named in ["C:\\tools\\op.exe", "C:\\Users\\someone\\AppData\\Local\\Temp\\OP.EXE", "op", "D:\\x\\Op"] {
+            assert!(named_like_cli(Path::new(named)), "{named}");
+        }
+        for other in ["C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", "C:\\tools\\top.exe", "C:\\op\\node.exe", "C:\\tools\\op.exe.bak", "C:\\tools\\op-ssh-sign.exe", ""] {
+            assert!(!named_like_cli(Path::new(other)), "{other}");
+        }
+        // a copy under another name holds the same, byte for byte
+        let dir = std::env::temp_dir().join(format!("claudedo-copy-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (first, copy, other, shorter) = (dir.join("first.bin"), dir.join("copy.bin"), dir.join("other.bin"), dir.join("shorter.bin"));
+        let mut bytes: Vec<u8> = (0..200_000u32).map(|n| (n % 251) as u8).collect();
+        std::fs::write(&first, &bytes).unwrap();
+        std::fs::write(&copy, &bytes).unwrap();
+        std::fs::write(&shorter, &bytes[..199_999]).unwrap();
+        bytes[150_000] ^= 1;
+        std::fs::write(&other, &bytes).unwrap();
+        assert!(same_file(&first, &copy));
+        // one byte apart, one byte shorter, not there, or empty
+        assert!(!same_file(&first, &other) && !same_file(&first, &shorter) && !same_file(&first, &dir.join("none.bin")));
+        std::fs::write(&other, b"").unwrap();
+        std::fs::write(&copy, b"").unwrap();
+        assert!(!same_file(&other, &copy));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     fn item(id: &str, title: &str, vault: &str) -> Item {
         Item { id: id.into(), title: title.into(), vault_id: format!("v{}", vault.len()), vault_name: vault.into(), password_only: false, host: String::new(), tags: String::new(), user: String::new() }
     }
@@ -922,17 +1030,26 @@ mod tests {
         std::fs::create_dir_all(programs.join("1Password CLI")).unwrap();
         std::fs::write(programs.join("1Password CLI").join("op.exe"), b"").unwrap();
         assert_eq!(find_in(Some(&local), Some(&programs)), Some(programs.join("1Password CLI").join("op.exe")));
-        // installed by winget for the user: that one comes first
+        // Installed by winget for the user as well: the copy in the PC's own
+        // folder, where only an administrator can write, still comes first.
         let package = local.join("Microsoft").join("WinGet").join("Packages").join("AgileBits.1Password.CLI_Microsoft.Winget.Source_8wekyb3d8bbwe");
         std::fs::create_dir_all(&package).unwrap();
         assert_eq!(find_in(Some(&local), Some(&programs)), Some(programs.join("1Password CLI").join("op.exe")));
         std::fs::write(package.join("op.exe"), b"").unwrap();
+        assert_eq!(find_in(Some(&local), Some(&programs)), Some(programs.join("1Password CLI").join("op.exe")));
+        // without the PC's own copy, the user's is the one
+        std::fs::remove_file(programs.join("1Password CLI").join("op.exe")).unwrap();
         assert_eq!(find_in(Some(&local), Some(&programs)), Some(package.join("op.exe")));
         // another package with a name that only starts the same does not count
         let other = local.join("Microsoft").join("WinGet").join("Packages").join("AgileBits.1Password.CLIX_x");
         std::fs::create_dir_all(&other).unwrap();
         std::fs::write(other.join("op.exe"), b"").unwrap();
         assert_eq!(find_in(Some(&local), Some(&programs)), Some(package.join("op.exe")));
+        // installed by winget for the whole PC: that one goes ahead of the user's
+        let shared = programs.join("WinGet").join("Packages").join("AgileBits.1Password.CLI_Microsoft.Winget.Source_8wekyb3d8bbwe");
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::write(shared.join("op.exe"), b"").unwrap();
+        assert_eq!(find_in(Some(&local), Some(&programs)), Some(shared.join("op.exe")));
         let _ = std::fs::remove_dir_all(&local);
         let _ = std::fs::remove_dir_all(&programs);
     }
@@ -959,7 +1076,7 @@ mod tests {
         assert_eq!(trouble_of("[ERROR] no accounts configured for use with 1Password CLI"), Trouble::NotLinked);
         assert_eq!(trouble_of("something new"), Trouble::Other);
         // none of the sentences repeats what op.exe said
-        for kind in [Trouble::NoCli, Trouble::NoStart, Trouble::Stopped, Trouble::TooLong, Trouble::Dismissed, Trouble::NotLinked, Trouble::Busy, Trouble::Gone, Trouble::Odd, Trouble::Other] {
+        for kind in [Trouble::NoCli, Trouble::NoStart, Trouble::Unsigned, Trouble::Stopped, Trouble::TooLong, Trouble::Dismissed, Trouble::NotLinked, Trouble::Busy, Trouble::Gone, Trouble::Odd, Trouble::Other] {
             assert!(!kind.said().is_empty() && !kind.for_window().is_empty() && !kind.for_claude().is_empty());
             assert!(!kind.for_claude().contains("[ERROR]"));
             assert!(kind == Trouble::Stopped || kind.for_claude().starts_with("Nothing was typed"));

@@ -24,18 +24,48 @@
 //! of its program and the text in its title bar (`front_window`). The user
 //! can tie a login to both, and ClaudeDo then types it nowhere else (field.rs).
 //!
-//! Since 0.4.6 the name of the program in front is also read before each
-//! thing Claude does on the screen, and before a login of 1Password is
-//! typed (`keeper_in_front`): where 1Password itself or the Windows Hello
-//! prompt it asks with is in front, Claude does not look and does not act,
-//! and nothing is typed. Windows is asked for the name of the program and
-//! for nothing else about it.
+//! Since 0.4.6 the name of the program in front is also read before Claude
+//! uses the keyboard, and before a login of 1Password is typed
+//! (`keeper_in_front`): where 1Password itself or the Windows Hello prompt
+//! it asks with is in front, no key is pressed and nothing is typed, for
+//! that window would get the keys. Windows is asked for the name of the
+//! program and for nothing else about it.
+//!
+//! Since 0.5.1 a click, a scroll or a move of the mouse that would land on a
+//! window of theirs is refused as well (`keeper_at`). For that Windows is
+//! asked which window is at that place, and which windows are on the
+//! screens, the top one first, and of each one: is it shown, how large is
+//! it, and which program is it of. Nothing is sent to any of those windows
+//! and nothing of what is in them is read. What this does not see:
+//! 1Password in a browser.
+//!
+//! Since 0.5.2 Claude looks at the screen whatever is on it, at the user's
+//! word: a window of 1Password that is open, in front or not, no longer
+//! stops a look. From 0.4.6 a look was refused while 1Password was in front,
+//! and 0.5.1 refused it while a window of 1Password showed anywhere on a
+//! screen, which stopped every task for as long as 1Password was open. What
+//! such a window shows at that moment goes to Claude with the rest of the
+//! screen. Claude's keys and Claude's mouse stay off it, as said above. The
+//! small grey copies ClaudeDo itself takes to see whether the screen changed
+//! are taken there as well (engine.rs, `shoot`); those stay in memory.
+//!
+//! Also taken back in 0.5.2: where the Esc key stays unheard, the mouse and
+//! the keyboard stay still, as they always did (`DEAF`), and a command, a
+//! file, a program or a setting goes through again. 0.5.1 let only a look
+//! through there.
 
-use windows::core::PWSTR;
-use windows::Win32::Foundation::{CloseHandle, HWND, RECT};
+use std::ffi::c_void;
+use std::path::PathBuf;
+
+use windows::core::{BOOL, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
-use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
-use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId};
+use windows::Win32::System::Threading::{GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, WindowFromPoint, GA_ROOT,
+    GWL_EXSTYLE, WS_EX_TRANSPARENT,
+};
 
 /// The window class of the Remote Desktop program of Windows (mstsc).
 const REMOTE_DESKTOP: &str = "TscShellContainerClass";
@@ -104,16 +134,14 @@ fn file_name(path: &str) -> String {
     path.rsplit(['\\', '/']).next().unwrap_or(path).to_lowercase()
 }
 
-/// Which program does this window belong to? Its file name, in small
-/// letters. This asks Windows for the name of the program and for nothing
-/// else about it. None: Windows does not say.
-fn program_of(window: HWND) -> Option<String> {
+/// Where the program of this process is: the file it was started from.
+/// This asks Windows for the name of the program and for nothing else about
+/// the process. None: Windows does not say, or the process is gone.
+pub fn image_of(process_id: u32) -> Option<PathBuf> {
+    if process_id == 0 {
+        return None;
+    }
     unsafe {
-        let mut process_id = 0u32;
-        GetWindowThreadProcessId(window, Some(&mut process_id));
-        if process_id == 0 {
-            return None;
-        }
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process_id).ok()?;
         let mut path = [0u16; 1024];
         let mut length = path.len() as u32;
@@ -122,8 +150,22 @@ fn program_of(window: HWND) -> Option<String> {
         if !named || length == 0 {
             return None;
         }
-        Some(file_name(&String::from_utf16_lossy(&path[..length as usize])))
+        Some(PathBuf::from(String::from_utf16_lossy(&path[..length as usize])))
     }
+}
+
+/// The process this window belongs to, by the number Windows knows it by. 0: Windows does not say.
+fn process_of(window: HWND) -> u32 {
+    let mut process_id = 0u32;
+    unsafe { GetWindowThreadProcessId(window, Some(&mut process_id)) };
+    process_id
+}
+
+/// Which program does this window belong to? Its file name, in small
+/// letters. This asks Windows for the name of the program and for nothing
+/// else about it. None: Windows does not say.
+fn program_of(window: HWND) -> Option<String> {
+    image_of(process_of(window)).map(|path| file_name(&path.to_string_lossy()))
 }
 
 /// The window in front, as far as a login goes (field.rs): a login can be
@@ -139,13 +181,14 @@ pub struct Window {
     pub title: String,
 }
 
-/// The programs Claude never looks at or acts on while one of their windows
-/// is in front: 1Password, and the Windows prompt that asks the user to
-/// approve with Windows Hello.
+/// The programs Claude's keys and Claude's mouse stay off: 1Password, and
+/// the Windows prompt that asks the user to approve with Windows Hello.
+/// Claude does see them, like anything else on the screen (since 0.5.2).
 const KEEPERS: [&str; 2] = ["1password.exe", "credentialuibroker.exe"];
 
-/// What Claude reads when 1Password or its Windows Hello prompt is in front.
-pub const KEEPER_IN_FRONT: &str = "1Password, or the Windows Hello prompt it asks the user with, is in front. ClaudeDo does not let you look at it or use the mouse or the keyboard on it: only the user approves, closes or works in it. Nothing of this call was done. Wait a few seconds with wait and try again; when it stays in front, stop there and say in your report that 1Password is waiting for the user.";
+/// What Claude reads when it asks for the keyboard while 1Password or its
+/// Windows Hello prompt is in front.
+pub const KEEPER_IN_FRONT: &str = "1Password, or the Windows Hello prompt it asks the user with, is in front, so that window would get the keys. ClaudeDo presses no key there and does not move or resize that window: only the user works in it. Nothing of this call was done. You can still look at the screen. To go on, bring the window you work in to the front with App in mode switch, look at the screen, and use the keyboard there. A Windows Hello prompt is the user's to answer: leave it alone, wait a few seconds with wait and look again, and when it stays, say in your report that it is waiting for the user.";
 
 /// Is this (a file name in small letters) 1Password or the Windows Hello prompt?
 pub fn is_keeper(program: &str) -> bool {
@@ -159,6 +202,125 @@ pub fn keeper_in_front() -> bool {
         let front = GetForegroundWindow();
         !front.0.is_null() && program_of(front).is_some_and(|program| is_keeper(&program))
     }
+}
+
+/// What Claude reads when a mouse step would land on a window of 1Password
+/// or of its Windows Hello prompt (since 0.5.1).
+pub const KEEPER_THERE: &str = "The place this call acts on is on a window of 1Password, or of the Windows Hello prompt it asks the user with. Only the user works in those: ClaudeDo does not let you click, scroll or move the mouse there. Nothing of this call was done. Go on in the window you work in; when the task cannot go on without that window, say in your report what the user has to do there.";
+
+/// A window on the screens, as far as 1Password goes: nothing of what is in it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Pane {
+    /// It is 1Password's, or the Windows Hello prompt's.
+    keeper: bool,
+    /// It is ClaudeDo's own.
+    own: bool,
+    /// Clicks go through it to what lies under it: nothing to click on.
+    through: bool,
+    edges: RECT,
+}
+
+/// The most windows that are looked at. A desktop has a few hundred.
+const MOST_PANES: usize = 4000;
+
+/// The window a mouse step at this place would land on: the top one there
+/// that does not let clicks through and is not ClaudeDo's own.
+fn under(panes: &[Pane], place: (i32, i32)) -> Option<&Pane> {
+    panes.iter().find(|pane| !pane.through && !pane.own && place.0 >= pane.edges.left && place.0 < pane.edges.right && place.1 >= pane.edges.top && place.1 < pane.edges.bottom)
+}
+
+/// What `EnumWindows` fills, window by window.
+struct Found {
+    panes: Vec<Pane>,
+    /// Which processes are 1Password's, as far as asked: one question a process.
+    keepers: Vec<(u32, bool)>,
+    own: u32,
+}
+
+/// One window Windows lists: is it shown, how large is it, and whose is it?
+unsafe extern "system" fn each(window: HWND, room: LPARAM) -> BOOL {
+    let found = &mut *(room.0 as *mut Found);
+    if found.panes.len() >= MOST_PANES {
+        return BOOL(0);
+    }
+    if !IsWindowVisible(window).as_bool() || IsIconic(window).as_bool() {
+        return BOOL(1);
+    }
+    // on another desktop, or kept out of sight by Windows itself
+    let mut cloaked = 0u32;
+    if DwmGetWindowAttribute(window, DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut c_void, std::mem::size_of::<u32>() as u32).is_ok() && cloaked != 0 {
+        return BOOL(1);
+    }
+    let mut outer = RECT::default();
+    if GetWindowRect(window, &mut outer).is_err() || outer.right <= outer.left || outer.bottom <= outer.top {
+        return BOOL(1);
+    }
+    let marks = GetWindowLongPtrW(window, GWL_EXSTYLE) as u32;
+    let process = process_of(window);
+    let keeper = match found.keepers.iter().find(|(id, _)| *id == process) {
+        Some((_, keeper)) => *keeper,
+        None => {
+            let keeper = image_of(process).is_some_and(|path| is_keeper(&file_name(&path.to_string_lossy())));
+            found.keepers.push((process, keeper));
+            keeper
+        }
+    };
+    // A window of 1Password counts as large as Windows says it is. Any other
+    // one counts as large as it is drawn: Windows gives a window an edge
+    // that is not drawn, and a step on that edge counts for what lies under it.
+    let mut drawn = RECT::default();
+    let edges = if !keeper && DwmGetWindowAttribute(window, DWMWA_EXTENDED_FRAME_BOUNDS, &mut drawn as *mut RECT as *mut c_void, std::mem::size_of::<RECT>() as u32).is_ok() && drawn.right > drawn.left && drawn.bottom > drawn.top {
+        drawn
+    } else {
+        outer
+    };
+    found.panes.push(Pane { keeper, own: process == found.own, through: marks & WS_EX_TRANSPARENT.0 != 0, edges });
+    BOOL(1)
+}
+
+/// The windows that are on the screens, the top one first.
+fn panes() -> Vec<Pane> {
+    unsafe {
+        let mut found = Found { panes: Vec::new(), keepers: Vec::new(), own: GetCurrentProcessId() };
+        // an early end is an error to Windows: what was found until then counts
+        let _ = EnumWindows(Some(each), LPARAM(&mut found as *mut Found as isize));
+        found.panes
+    }
+}
+
+/// Would a mouse step at one of these places land on a window of 1Password
+/// or of its Windows Hello prompt? No place: where the pointer is now. Asked
+/// two ways, and either yes counts: which window Windows itself finds at that
+/// place, and which one is the top one there among the windows on the screens.
+pub fn keeper_at(places: &[(i32, i32)]) -> bool {
+    let mut places = places.to_vec();
+    unsafe {
+        if places.is_empty() {
+            let mut pointer = POINT::default();
+            if GetCursorPos(&mut pointer).is_ok() {
+                places.push((pointer.x, pointer.y));
+            }
+        }
+        if places.iter().any(|&(x, y)| {
+            let hit = WindowFromPoint(POINT { x, y });
+            if hit.0.is_null() {
+                return false;
+            }
+            let top = GetAncestor(hit, GA_ROOT);
+            program_of(if top.0.is_null() { hit } else { top }).is_some_and(|program| is_keeper(&program))
+        }) {
+            return true;
+        }
+    }
+    let panes = panes();
+    places.iter().any(|&place| under(&panes, place).is_some_and(|pane| pane.keeper))
+}
+
+/// The number Windows knows the window in front by, and nothing else of it:
+/// which window a login is for, the moment Claude asks for it. 0: nothing
+/// is in front.
+pub fn front_number() -> isize {
+    unsafe { GetForegroundWindow().0 as isize }
 }
 
 /// Which window is in front, for a login that is about to be typed: its
@@ -196,6 +358,27 @@ mod tests {
     }
 
     const SCREEN: RECT = RECT { left: 0, top: 0, right: 1920, bottom: 1200 };
+
+    fn pane(keeper: bool, edges: (i32, i32, i32, i32)) -> Pane {
+        Pane { keeper, own: false, through: false, edges: RECT { left: edges.0, top: edges.1, right: edges.2, bottom: edges.3 } }
+    }
+
+    #[test]
+    fn a_mouse_step_lands_on_the_top_window_at_that_place() {
+        let keeper = pane(true, (200, 100, 1200, 900));
+        let editor = pane(false, (0, 0, 1920, 1200));
+        let veil = Pane { own: true, through: true, ..pane(false, (0, 0, 1920, 1200)) };
+        let hit = |panes: &[Pane], place| under(panes, place).is_some_and(|pane| pane.keeper);
+        // on 1Password, also under ClaudeDo's own marks on the screen
+        assert!(hit(&[keeper, editor], (300, 200)));
+        assert!(hit(&[veil, keeper, editor], (300, 200)));
+        // next to it, on its far edge, and where another window lies over it
+        assert!(!hit(&[keeper, editor], (100, 50)));
+        assert!(!hit(&[keeper, editor], (1200, 900)));
+        assert!(!hit(&[editor, keeper], (300, 200)));
+        // nothing there at all
+        assert!(!hit(&[keeper], (1500, 1000)));
+    }
 
     #[test]
     fn a_full_screen_window_covers_its_screen() {
@@ -239,5 +422,16 @@ mod tests {
         assert!(FREED.contains("bring this window to the front again before you write your report"));
         // it could not be: no way around, the user has to do it
         assert!(DEAF.contains("Do not try to get around this") && DEAF.contains("Tell the user"));
+    }
+
+    #[test]
+    fn with_1password_in_front_claude_still_looks_and_is_told_how_to_go_on() {
+        // no key goes to it, and Claude is not sent away empty-handed
+        assert!(KEEPER_IN_FRONT.contains("ClaudeDo presses no key there") && KEEPER_IN_FRONT.contains("Nothing of this call was done"));
+        assert!(KEEPER_IN_FRONT.contains("You can still look at the screen") && KEEPER_IN_FRONT.contains("App in mode switch"));
+        // a look is never refused for it: neither sentence says so
+        assert!(!KEEPER_IN_FRONT.contains("does not let you look") && !KEEPER_THERE.contains("look at the screen while"));
+        // the mouse stays off such a window, and the task goes on elsewhere
+        assert!(KEEPER_THERE.contains("does not let you click, scroll or move the mouse there") && KEEPER_THERE.contains("Go on in the window you work in"));
     }
 }

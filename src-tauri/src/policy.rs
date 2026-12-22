@@ -90,7 +90,7 @@ pub fn claude_code_tools(switches: Tools) -> Vec<&'static str> {
 /// Every tool name that may run, as Claude's side spells them.
 pub fn allowed(switches: Tools) -> Vec<String> {
     let mut names: Vec<String> = engine_tools(switches).iter().map(|tool| format!("{ENGINE}{tool}")).collect();
-    for own in ["list_logins", "type_login", "type_text", "press_keys", "wait"] {
+    for own in ["list_logins", "type_login", "type_text", "press_keys", "wait", "read_text"] {
         names.push(format!("{OWN}{own}"));
     }
     names.extend(claude_code_tools(switches).iter().map(|tool| tool.to_string()));
@@ -160,7 +160,10 @@ fn edge(c: Option<char>) -> bool {
 /// 1Password? "op" counts at the start of a command only (the start of the
 /// text or of a line, or after ; | & ( { = or a quote, with a path in front
 /// of it or not), followed by one of its own words, so "klik op account" in
-/// a sentence does not count. "op.exe" and "op://" count anywhere.
+/// a sentence does not count. Since 0.5.1 a flag right after it counts like
+/// one of its words ("op --format json item list"). "op.exe" and "op://"
+/// count anywhere. This reads text: a command that puts the name together
+/// out of parts is not seen here (engine.rs, `watch_family`, is for that).
 pub fn asks_1password(text: &str) -> bool {
     let lower = text.to_lowercase();
     if lower.contains("op://") {
@@ -211,11 +214,75 @@ pub fn asks_1password(text: &str) -> bool {
         // and what comes after it is one of the CLI's own words, or nothing
         let next: String = chars[at + 2..].iter().skip_while(|c| c.is_whitespace()).take_while(|c| !c.is_whitespace()).collect();
         let next = next.trim_matches(|c| c == '"' || c == '\'' || c == ';' || c == '|' || c == ')');
-        if next.is_empty() || OP_WORDS.contains(&next) {
+        if next.is_empty() || OP_WORDS.contains(&next) || is_flag(next) {
             return true;
         }
     }
     false
+}
+
+/// Is this a flag of a command: one or two dashes and then a letter?
+/// "--format" and "-h" are, "-5" and "-" are not.
+fn is_flag(word: &str) -> bool {
+    let rest = word.strip_prefix("--").or_else(|| word.strip_prefix('-'));
+    rest.is_some_and(|rest| rest.chars().next().is_some_and(|first| first.is_ascii_alphabetic()))
+}
+
+/// Every text a value holds, however it is given (since 0.5.1): a text, a
+/// list of texts, a list written out as text the way the engine takes it
+/// too ("[\"a\", \"b\"]"), or any of those further in. A list also counts as
+/// one text, its parts with a space between them: that is how a program
+/// gets its arguments. Up to 0.5.0 only a plain text was read, so a command
+/// given as a list went past every filter in `judge`.
+fn texts_in(value: &Value, into: &mut Vec<String>, depth: usize) {
+    if depth > 8 {
+        return;
+    }
+    match value {
+        Value::String(text) => {
+            let written = text.trim_start();
+            if written.starts_with('[') || written.starts_with('{') {
+                if let Ok(inner @ (Value::Array(_) | Value::Object(_))) = serde_json::from_str::<Value>(text) {
+                    texts_in(&inner, into, depth + 1);
+                }
+            }
+            into.push(text.clone());
+        }
+        Value::Array(list) => {
+            for part in list {
+                texts_in(part, into, depth + 1);
+            }
+            // and the parts as one line: what the list itself holds, in its order
+            let parts: Vec<&str> = list.iter().filter_map(Value::as_str).collect();
+            if parts.len() > 1 {
+                into.push(parts.join(" "));
+            }
+        }
+        Value::Object(map) => {
+            for part in map.values() {
+                texts_in(part, into, depth + 1);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Every text in what a call gives.
+pub fn texts(input: &Value) -> Vec<String> {
+    let mut all = Vec::new();
+    texts_in(input, &mut all, 0);
+    all
+}
+
+/// Every text a call gives under one of these names.
+fn texts_under(input: &Value, keys: &[&str]) -> Vec<String> {
+    let mut all = Vec::new();
+    for key in keys {
+        if let Some(value) = input.get(key) {
+            texts_in(value, &mut all, 0);
+        }
+    }
+    all
 }
 
 /// Does this name 1Password itself, as a program to start or a window to switch to?
@@ -246,10 +313,16 @@ pub fn judge(tool: &str, input: &Value, switches: Tools) -> Verdict {
                     Err(why) => Verdict::Deny(why),
                 }
             }
-            "wait" => match wait_of(tool, input) {
-                Some(_) => look(),
-                None => Verdict::Deny("A wait takes from half a second to sixty seconds. Give seconds as a number from 0.5 to 60.".into()),
+            "wait" => match (wait_of(tool, input), input.get("until_text")) {
+                (None, _) => Verdict::Deny("A wait takes from half a second to sixty seconds. Give seconds as a number from 0.5 to 60.".into()),
+                // a text of nothing but spaces is no text: a wait like any other
+                (Some(_), None | Some(Value::Null)) => look(),
+                (Some(_), Some(Value::String(text))) if text.trim().is_empty() && text.encode_utf16().count() <= MOST_UNTIL => look(),
+                (Some(_), Some(_)) if until_of(input).is_some() => look(),
+                (Some(_), Some(_)) => Verdict::Deny(format!("until_text is a short text to wait for, such as Done, at most {MOST_UNTIL} characters. Nothing was waited for.")),
             },
+            // it reads the screen, and touches nothing on it
+            "read_text" => look(),
             _ => Verdict::Deny("ClaudeDo has no such tool.".into()),
         };
     }
@@ -285,10 +358,17 @@ pub fn judge(tool: &str, input: &Value, switches: Tools) -> Verdict {
         // user's switch for files.
         return Verdict::Deny("Saving a picture of the screen to a file is switched off in ClaudeDo's settings. Look at the screen without save_path.".into());
     }
+    // 1Password itself is not started or brought to the front by Claude.
+    // Without a mode the engine starts a program, so that is what counts.
+    let app_mode = (name == "App").then(|| input.get("mode").and_then(Value::as_str).unwrap_or("launch"));
+    if app_mode.is_some_and(|mode| mode != "resize") && texts_under(input, &["name", "executable", "path", "arguments", "args", "cwd"]).iter().any(|text| names_1password(text)) {
+        return Verdict::Deny(NO_1PASSWORD.into());
+    }
     // The 1Password CLI is ClaudeDo's alone, and only for type_login: Claude
-    // does not reach it with a command, a script or the clipboard.
-    let text_in = |key: &str| input.get(key).and_then(Value::as_str).unwrap_or("");
-    if ["command", "text", "content", "script", "arguments", "args"].iter().any(|key| asks_1password(text_in(key))) {
+    // does not reach it with a command, a script or the clipboard. Since
+    // 0.5.1 every text of the call is read, whatever it is called and also
+    // when it is given as a list.
+    if texts(input).iter().any(|text| asks_1password(text)) {
         return Verdict::Deny(NO_OP.into());
     }
     // Claude puts text on the clipboard, and does not read it (0.4.7). A call
@@ -302,15 +382,10 @@ pub fn judge(tool: &str, input: &Value, switches: Tools) -> Verdict {
     // Nor does a command, a script or a program Claude starts read it for
     // Claude. What Claude types is not looked at for this: in a window it
     // shows no more than a paste does.
-    if ["command", "script", "content", "arguments", "args"].iter().any(|key| reaches_clipboard(text_in(key))) {
+    if texts_under(input, &["command", "script", "content", "arguments", "args", "executable"]).iter().any(|text| reaches_clipboard(text)) {
         return Verdict::Deny(NO_CLIPBOARD_COMMAND.into());
     }
-    if name == "App" {
-        // Without a mode the engine starts a program, so that is what counts.
-        let mode = input.get("mode").and_then(Value::as_str).unwrap_or("launch");
-        if mode != "resize" && ["name", "executable", "path", "arguments", "args"].iter().any(|key| names_1password(text_in(key))) {
-            return Verdict::Deny(NO_1PASSWORD.into());
-        }
+    if let Some(mode) = app_mode {
         return match mode {
             "switch" => look(),
             // A Remote Desktop session counts as deaf to Esc for as long as
@@ -355,12 +430,99 @@ pub fn quiet(tool: &str, _input: &Value) -> bool {
     }
 }
 
+/// The places on the screen a mouse call of the engine acts on: where it
+/// clicks, scrolls or moves to, and where a drag starts. An empty list: the
+/// call names no place, so it acts where the pointer is. None: this is no
+/// mouse call, or it names an element by its number.
+pub fn mouse_places(tool: &str, input: &Value) -> Option<Vec<(i32, i32)>> {
+    let name = tool.strip_prefix(ENGINE)?;
+    if !HANDS.contains(&name) {
+        return None;
+    }
+    let places: Vec<(i32, i32)> = ["loc", "from_loc"].iter().filter_map(|key| point(input, key)).collect();
+    if places.is_empty() && input.get("label").is_some_and(|label| !label.is_null()) {
+        return None;
+    }
+    Some(places)
+}
+
+/// Does this call read the text on the screen (ClaudeDo's own read_text,
+/// since 0.5.0)? Like a look it waits for the screen to answer what Claude
+/// did last. Unlike a look it does not show where the keyboard is, so a
+/// login still needs a look first (engine.rs, `LOOK_FIRST`).
+pub fn reads(tool: &str) -> bool {
+    tool.strip_prefix(OWN) == Some("read_text")
+}
+
+/// The longest text a wait may wait for, in characters.
+pub const MOST_UNTIL: usize = 80;
+
+/// The text a wait waits for (until_text), when it names one that may be
+/// asked for: not empty, and short.
+pub fn until_of(input: &Value) -> Option<String> {
+    let given = input.get("until_text")?.as_str()?;
+    // as long as the tool itself allows (sidecar.mjs), spaces and all, and
+    // counted as it counts: a character outside the most common ones, such
+    // as an emoji, counts twice there
+    if given.encode_utf16().count() > MOST_UNTIL {
+        return None;
+    }
+    let text = given.trim();
+    (!text.is_empty() && !text.chars().any(char::is_control)).then(|| text.to_string())
+}
+
+/// Does this call start a program or bring another window to the front (App
+/// in a mode other than resize)? Where that window lands, and which part of
+/// it has the keyboard, is not known before a look: a mouse or keyboard step
+/// after it in the same message is not done (engine.rs, `AFTER_APP`).
+pub fn unsure_after(tool: &str, input: &Value) -> bool {
+    tool.strip_prefix(ENGINE) == Some("App") && input.get("mode").and_then(Value::as_str).unwrap_or("launch") != "resize"
+}
+
+/// Does this call bring a window to the front that was there already (App
+/// in mode switch)? What it shows was there before Claude's action, so a
+/// wait for a text after it does not count that as new (engine.rs, `wait`).
+pub fn switches_to(tool: &str, input: &Value) -> bool {
+    tool.strip_prefix(ENGINE) == Some("App") && input.get("mode").and_then(Value::as_str) == Some("switch")
+}
+
+/// The part of the screen read_text is to read, when it names one:
+/// left, top, right and bottom, in the coordinates a click uses. None: the
+/// window in front.
+pub fn region_of(input: &Value) -> Option<(i32, i32, i32, i32)> {
+    match numbers(input, "region")?.as_slice() {
+        [left, top, right, bottom] if right > left && bottom > top => Some((*left as i32, *top as i32, *right as i32, *bottom as i32)),
+        _ => None,
+    }
+}
+
 /// Is this call a look at the screen: a picture of it, or the list of what
 /// is on it? A look that follows closely on something Claude did is held back
 /// a moment, so the screen has answered before the picture is taken
 /// (engine.rs, `gate`).
 pub fn looks(tool: &str) -> bool {
     matches!(tool.strip_prefix(ENGINE), Some("Screenshot" | "Snapshot"))
+}
+
+/// Does the engine itself wait a moment after this call has done its work,
+/// before it comes back? Windows-MCP sleeps after the mouse button went up
+/// and after the last turn of the wheel; a hover (a click with clicks 0)
+/// only moves the pointer and does not. Since 0.5.0 a look that follows such
+/// a call is held back that much less (engine.rs, `windows_mcp_tail`).
+pub fn waits_after(tool: &str, input: &Value) -> bool {
+    match tool.strip_prefix(ENGINE) {
+        // clicks 0 only moves the mouse there, and then Windows-MCP does not wait
+        Some("Click") => !matches!(input.get("clicks"), Some(clicks) if clicks.as_f64() == Some(0.0) || clicks.as_str().is_some_and(|text| text.trim().parse::<f64>() == Ok(0.0))),
+        Some("Scroll") => true,
+        _ => false,
+    }
+}
+
+/// Does this press_keys call open the Start menu: win on its own, the way
+/// `keys::spell` allows it, or Ctrl+Esc, which is the same press to Windows?
+pub fn presses_win(input: &Value) -> bool {
+    let wanted = input.get("keys").and_then(Value::as_str).unwrap_or("");
+    keys::spell(wanted, 1).is_ok_and(|spelled| spelled == "^{ESC}")
 }
 
 /// How long a call lets ClaudeDo wait at the most, when it is ClaudeDo's own
@@ -499,7 +661,7 @@ pub fn describe(tool: &str, input: &Value) -> (String, String) {
         let login = short(text_of(input, "login").unwrap_or("?"), 40);
         return match name {
             "type_login" if text_of(input, "field") == Some("user") => ("login".into(), format!("The user name of \"{login}\"")),
-            "type_login" => ("login".into(), format!("The password of \"{login}\", hidden")),
+            "type_login" => ("login".into(), format!("The password of \"{login}\", not shown here")),
             "type_text" => {
                 let text = short(text_of(input, "text").unwrap_or("?"), 64);
                 let enter = if is_true(input, "press_enter") { ", then Enter" } else { "" };
@@ -512,9 +674,14 @@ pub fn describe(tool: &str, input: &Value) -> (String, String) {
                     many => ("shortcut".into(), format!("{wanted}, {many} times")),
                 }
             }
-            "wait" => match input.get("seconds").and_then(Value::as_f64) {
-                Some(seconds) => ("wait".into(), format!("Up to {seconds} s")),
-                None => ("wait".into(), "?".into()),
+            "wait" => match (input.get("seconds").and_then(Value::as_f64), until_of(input)) {
+                (Some(seconds), Some(until)) => ("wait".into(), format!("Up to {seconds} s, until \"{}\"", short(&until, 40))),
+                (Some(seconds), None) => ("wait".into(), format!("Up to {seconds} s")),
+                (None, _) => ("wait".into(), "?".into()),
+            },
+            "read_text" => match region_of(input) {
+                Some((left, top, right, bottom)) => ("read".into(), format!("The text in a part of the screen, {} by {}", right - left, bottom - top)),
+                None => ("read".into(), "The text in the window in front".into()),
             },
             _ => ("logins".into(), "The names in the vault".into()),
         };
@@ -615,8 +782,8 @@ mod tests {
         assert!(!all.contains(&"Scrape") && !all.contains(&"Notification"));
         // nine from the engine whatever the switches say, and four more with all of them on
         assert_eq!((base.len(), all.len()), (9, 13));
-        // ClaudeDo's own five on top of those, and with everything on the web search
-        assert_eq!((allowed(OFF).len(), allowed(ALL).len()), (14, 19));
+        // ClaudeDo's own six on top of those, and with everything on the web search
+        assert_eq!((allowed(OFF).len(), allowed(ALL).len()), (15, 20));
         assert!(allowed(OFF).contains(&"mcp__windows__Click".to_string()));
         assert!(allowed(OFF).contains(&"mcp__claudedo__type_login".to_string()));
         assert!(!allowed(OFF).contains(&"mcp__windows__PowerShell".to_string()));
@@ -824,6 +991,74 @@ mod tests {
     }
 
     #[test]
+    fn a_flag_before_its_first_word_does_not_hide_the_1password_cli() {
+        for asked in ["op --format json item list", "op -h", "op --account my item get vcenter", "Get-Date; op --cache item list", "cmd /c op --version"] {
+            assert!(asks_1password(asked), "{asked}");
+        }
+        // a dash that is no flag, and "op" in a sentence
+        for fine in ["op -5 graden", "op - en neer", "let op --format", "klik op -h", "zet op ---"] {
+            assert!(!asks_1password(fine), "{fine}");
+        }
+        assert!(is_flag("--format") && is_flag("-h") && !is_flag("-5") && !is_flag("-") && !is_flag("--") && !is_flag("---x") && !is_flag("format"));
+    }
+
+    #[test]
+    fn a_command_given_as_a_list_is_read_like_one_given_as_text() {
+        let powershell = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+        // the 1Password CLI, as one argument, as words of their own, and as a list written out as text
+        for args in [json!(["-NoProfile", "-Command", "op item list"]), json!(["/c", "op", "item", "list"]), json!("[\"/c\", \"op\", \"whoami\"]"), json!(["-c", "op --format json item list"]), json!([["-c"], ["op read op://a/b/c"]])] {
+            // refused either as the command line of 1Password or as 1Password itself
+            assert!(denied(judge("mcp__windows__App", &json!({ "mode": "launch_executable", "executable": powershell, "args": args }), ALL)), "{args}");
+        }
+        assert_eq!(judge("mcp__windows__App", &json!({ "mode": "launch_executable", "executable": powershell, "args": ["-NoProfile", "-Command", "op item list"] }), ALL), Verdict::Deny(NO_OP.into()));
+        // the clipboard
+        for args in [json!(["-NoProfile", "-Command", "Get-Clipboard"]), json!(["-c", "gcb"]), json!("[\"-c\", \"Get-Clipboard -Raw\"]")] {
+            assert_eq!(judge("mcp__windows__App", &json!({ "mode": "launch_executable", "executable": powershell, "args": args }), ALL), Verdict::Deny(NO_CLIPBOARD_COMMAND.into()), "{args}");
+        }
+        assert_eq!(judge("mcp__windows__PowerShell", &json!({ "command": ["Get-Date;", "Get-Clipboard"] }), ALL), Verdict::Deny(NO_CLIPBOARD_COMMAND.into()));
+        // 1Password itself, as a program to start
+        for input in [json!({ "mode": "launch_executable", "executable": "C:\\Program Files\\1Password\\app\\8\\1Password.exe" }), json!({ "mode": "launch_executable", "executable": "C:\\x\\run.exe", "args": ["C:\\tools\\op.exe"] }), json!({ "name": ["1Password"] })] {
+            assert_eq!(judge("mcp__windows__App", &input, ALL), Verdict::Deny(NO_1PASSWORD.into()), "{input}");
+        }
+        // whatever a text is called, it is read
+        assert_eq!(judge("mcp__windows__PowerShell", &json!({ "command": "Get-Date", "note": "op item list" }), ALL), Verdict::Deny(NO_OP.into()));
+        assert_eq!(judge("mcp__windows__Registry", &json!({ "mode": "set", "path": "HKCU:\\Software\\x", "value": "op://a/b/c" }), ALL), Verdict::Deny(NO_OP.into()));
+        // and a list that asks for neither still goes
+        assert_eq!(judge("mcp__windows__App", &json!({ "mode": "launch_executable", "executable": "C:\\Windows\\notepad.exe", "args": ["C:\\notes\\todo.txt"] }), ALL), look());
+        assert_eq!(judge("mcp__windows__FileSystem", &json!({ "mode": "read", "path": "C:\\Users\\me\\op\\notes.txt" }), ALL), look());
+        assert_eq!(judge("mcp__windows__Screenshot", &json!({ "display": [1] }), OFF), look());
+    }
+
+    #[test]
+    fn every_text_of_a_call_is_found() {
+        assert_eq!(texts(&json!({ "a": "one", "b": 2, "c": null, "d": true })), ["one"]);
+        // a list is its parts and, as one line, the parts together
+        assert_eq!(texts(&json!({ "args": ["-c", "x y"] })), ["-c", "x y", "-c x y"]);
+        assert_eq!(texts(&json!({ "args": ["alone"] })), ["alone"]);
+        // a list written out as text is read as that list, and as the text it is
+        assert_eq!(texts(&json!({ "args": "[\"a\", \"b\"]" })), ["a", "b", "a b", "[\"a\", \"b\"]"]);
+        // text that only looks like a list stays text
+        assert_eq!(texts(&json!({ "text": "[not a list" })), ["[not a list"]);
+        // further in
+        assert_eq!(texts(&json!({ "outer": { "inner": ["a", ["b", "c"]] } })), ["a", "b", "c", "b c"]);
+        assert_eq!(texts_under(&json!({ "name": "x", "args": ["y"], "other": "z" }), &["name", "args"]), ["x", "y"]);
+    }
+
+    #[test]
+    fn a_mouse_call_says_where_it_acts() {
+        assert_eq!(mouse_places("mcp__windows__Click", &json!({ "loc": [512, 300] })), Some(vec![(512, 300)]));
+        assert_eq!(mouse_places("mcp__windows__Move", &json!({ "loc": [400, 300], "drag": true, "from_loc": [100, 100] })), Some(vec![(400, 300), (100, 100)]));
+        assert_eq!(mouse_places("mcp__windows__Scroll", &json!({ "loc": "[-300, 40]", "direction": "down" })), Some(vec![(-300, 40)]));
+        // no place named: it acts where the pointer is
+        assert_eq!(mouse_places("mcp__windows__Scroll", &json!({ "direction": "down" })), Some(vec![]));
+        assert_eq!(mouse_places("mcp__windows__Click", &json!({ "label": null })), Some(vec![]));
+        // an element by its number, and what is no mouse call
+        assert_eq!(mouse_places("mcp__windows__Click", &json!({ "label": 14 })), None);
+        assert_eq!(mouse_places("mcp__windows__Screenshot", &json!({ "loc": [1, 2] })), None);
+        assert_eq!(mouse_places("mcp__claudedo__type_text", &json!({ "text": "x" })), None);
+    }
+
+    #[test]
     fn claude_puts_text_on_the_clipboard_and_does_not_read_it() {
         for switches in [OFF, ALL] {
             // reading, and a call that does not say it puts text on it
@@ -1018,8 +1253,103 @@ mod tests {
     fn a_password_never_shows_in_a_step() {
         let (name, detail) = describe("mcp__claudedo__type_login", &json!({ "login": "lab login", "field": "password" }));
         assert_eq!(name, "login");
-        assert_eq!(detail, "The password of \"lab login\", hidden");
+        assert_eq!(detail, "The password of \"lab login\", not shown here");
         let (_, user) = describe("mcp__claudedo__type_login", &json!({ "login": "lab login", "field": "user" }));
         assert_eq!(user, "The user name of \"lab login\"");
+    }
+
+    #[test]
+    fn the_engine_waits_after_a_click_and_a_scroll_but_not_after_a_hover() {
+        use serde_json::json;
+        let click = format!("{ENGINE}Click");
+        let scroll = format!("{ENGINE}Scroll");
+        assert!(waits_after(&click, &json!({ "loc": [1, 2] })));
+        assert!(waits_after(&click, &json!({ "loc": [1, 2], "clicks": 2, "button": "right" })));
+        assert!(!waits_after(&click, &json!({ "loc": [1, 2], "clicks": 0 })));
+        assert!(!waits_after(&click, &json!({ "loc": [1, 2], "clicks": "0" })));
+        // a number as Claude may write it
+        assert!(!waits_after(&click, &json!({ "loc": [1, 2], "clicks": 0.0 })));
+        assert!(!waits_after(&click, &json!({ "loc": [1, 2], "clicks": " 0.0 " })));
+        assert!(waits_after(&click, &json!({ "loc": [1, 2], "clicks": 1.0 })));
+        assert!(waits_after(&scroll, &json!({ "direction": "down" })));
+        for other in ["Move", "Screenshot", "Snapshot", "App"] {
+            assert!(!waits_after(&format!("{ENGINE}{other}"), &json!({})), "{other}");
+        }
+        assert!(!waits_after(&format!("{OWN}press_keys"), &json!({ "keys": "enter" })));
+    }
+
+    #[test]
+    fn the_windows_key_is_known_whatever_it_is_called() {
+        use serde_json::json;
+        // ctrl+esc is the same press to Windows: it opens the Start menu as well
+        for keys in ["win", "Windows", " super ", "meta", "cmd", "ctrl+esc"] {
+            assert!(presses_win(&json!({ "keys": keys })), "{keys}");
+        }
+        for keys in ["esc", "shift+esc", "ctrl+shift+esc", "enter", "win+r", ""] {
+            assert!(!presses_win(&json!({ "keys": keys })), "{keys}");
+        }
+    }
+
+    #[test]
+    fn a_wait_may_wait_for_a_short_text() {
+        use serde_json::json;
+        let wait = format!("{OWN}wait");
+        let on = Tools::default();
+        assert_eq!(judge(&wait, &json!({ "seconds": 30, "until_text": "Done" }), on), look());
+        assert_eq!(judge(&wait, &json!({ "seconds": 30, "until_text": null }), on), look());
+        assert_eq!(until_of(&json!({ "until_text": "  PS C:\\> " })), Some("PS C:\\>".to_string()));
+        for bad in [json!(12), json!("x".repeat(MOST_UNTIL + 1)), json!(" ".repeat(MOST_UNTIL + 1)), json!("one\ntwo")] {
+            assert!(matches!(judge(&wait, &json!({ "seconds": 30, "until_text": bad }), on), Verdict::Deny(_)), "{bad}");
+        }
+        // an empty text is no text: a wait like any other, also in the chat
+        for blank in [json!(""), json!("   ")] {
+            assert_eq!(judge(&wait, &json!({ "seconds": 30, "until_text": blank }), on), look());
+            assert_eq!(until_of(&json!({ "until_text": blank })), None);
+            assert_eq!(describe(&wait, &json!({ "seconds": 30, "until_text": blank })).1, "Up to 30 s");
+        }
+        // counted as the tool counts it: an emoji is two
+        assert!(until_of(&json!({ "until_text": "x".repeat(MOST_UNTIL - 2) + "\u{1F600}" })).is_some());
+        assert_eq!(until_of(&json!({ "until_text": "x".repeat(MOST_UNTIL - 1) + "\u{1F600}" })), None);
+        assert_eq!(describe(&wait, &json!({ "seconds": 30, "until_text": "Done" })), ("wait".to_string(), "Up to 30 s, until \"Done\"".to_string()));
+        // what the tool takes is counted with its spaces, as the tool counts it
+        let padded = format!("  {}  ", "x".repeat(MOST_UNTIL - 2));
+        assert_eq!(padded.chars().count(), MOST_UNTIL + 2);
+        assert_eq!(until_of(&json!({ "until_text": padded })), None);
+        assert!(until_of(&json!({ "until_text": "x".repeat(MOST_UNTIL) })).is_some());
+    }
+
+    #[test]
+    fn what_app_starts_or_brings_forward_is_looked_at_before_anything_is_done_in_it() {
+        use serde_json::json;
+        let app = format!("{ENGINE}App");
+        assert!(unsure_after(&app, &json!({ "mode": "launch", "name": "notepad" })));
+        assert!(unsure_after(&app, &json!({ "mode": "switch", "name": "notepad" })));
+        // without a mode the engine starts a program
+        assert!(unsure_after(&app, &json!({ "name": "notepad" })));
+        // a window made larger stays where it is, with the keyboard where it was
+        assert!(!unsure_after(&app, &json!({ "mode": "resize", "window_size": [1200, 800] })));
+        assert!(!unsure_after(&format!("{ENGINE}Click"), &json!({ "loc": [1, 2] })));
+        // only a switch brings forward what was there already
+        assert!(switches_to(&app, &json!({ "mode": "switch", "name": "notepad" })));
+        assert!(!switches_to(&app, &json!({ "name": "notepad" })) && !switches_to(&app, &json!({ "mode": "launch", "name": "notepad" })));
+    }
+
+    #[test]
+    fn reading_the_text_on_the_screen_is_a_look_of_its_own() {
+        use serde_json::json;
+        let read = format!("{OWN}read_text");
+        assert_eq!(judge(&read, &json!({}), Tools::default()), look());
+        assert!(allowed(Tools::default()).contains(&read));
+        assert!(reads(&read) && !looks(&read) && !quiet(&read, &json!({})));
+        assert!(!reads(&format!("{ENGINE}Screenshot")));
+        assert_eq!(describe(&read, &json!({})).0, "read");
+        // or a part of the screen, in the coordinates a click uses
+        assert_eq!(judge(&read, &json!({ "region": [0, 0, 400, 300] }), Tools::default()), look());
+        assert_eq!(region_of(&json!({ "region": [10, 20, 410, 320] })), Some((10, 20, 410, 320)));
+        assert_eq!(region_of(&json!({ "region": "[10, 20, 410, 320]" })), Some((10, 20, 410, 320)));
+        assert_eq!(describe(&read, &json!({ "region": [10, 20, 410, 320] })).1, "The text in a part of the screen, 400 by 300");
+        for bad in [json!({ "region": [10, 20, 5, 320] }), json!({ "region": [1, 2, 3] }), json!({ "region": null }), json!({})] {
+            assert_eq!(region_of(&bad), None, "{bad}");
+        }
     }
 }

@@ -50,8 +50,8 @@ ClaudeDo is a small window for Windows that waits on top, out of the taskbar, un
 |:--|:--|
 | **One&nbsp;task&nbsp;at&nbsp;a&nbsp;time** | Each task runs in a process of its own. <kbd>Esc</kbd> ends it, and everything it started, at once. |
 | **Talk&nbsp;instead&nbsp;of&nbsp;type** | <kbd>End</kbd> starts and stops the microphone. Speech becomes text on the PC itself with whisper.cpp, and the text appears while you talk. The sound never leaves the PC and is never saved. |
-| **A&nbsp;vault&nbsp;for&nbsp;logins** | Logins are sealed with Windows DPAPI and, if you set one, a vault password. Claude only ever gets their names. When Claude needs one, ClaudeDo types it itself: the user name and password never reach Claude, Anthropic, a chat or the log. |
-| **1Password** | Linked once, ClaudeDo asks the 1Password CLI for one field at the moment it types it, and keeps nothing. |
+| **A&nbsp;vault&nbsp;for&nbsp;logins** | Logins are sealed with Windows DPAPI and, if you set one, a vault password. ClaudeDo gives Claude their names, never what is in them. When Claude needs one, ClaudeDo types it itself: it never sends the user name or the password to Claude or Anthropic, and never writes them into a chat or the log. What can be read on the screen after typing is on Claude's next screenshot (see [Safety](#safety)). |
+| **1Password** | Linked once, ClaudeDo asks the 1Password CLI for one field at the moment it types it, and wipes it after. While a task runs it holds the list of your logins, with their user names, in memory to search in. On disk it keeps only the link, sealed like a login: which account, and the rules you gave a login. |
 | **Rules&nbsp;of&nbsp;your&nbsp;own** | Standing instructions for Claude, a choice of model and effort, and switches for PowerShell, files, system tools and web search. |
 | **Made&nbsp;to&nbsp;be&nbsp;looked&nbsp;at** | Six colour themes and seven moving ASCII backgrounds, under a title set in a TheDraw font from the DOS art scene. |
 
@@ -95,7 +95,7 @@ ClaudeDo is a small window for Windows that waits on top, out of the taskbar, un
               ║    engine / sidecar.mjs     ║  Claude Agent SDK
               ╚══════════════╤══════════════╝
                              │
-              ╔══════════════▼══════════════╗        screenshots
+              ╔══════════════▼══════════════╗ task and screenshots
               ║         Claude Code         ║ ─────────────────────►  Anthropic
               ╚═══════╤═════════════╤═══════╝
                       │             │
@@ -106,7 +106,7 @@ ClaudeDo is a small window for Windows that waits on top, out of the taskbar, un
               ╚══════════════╝ ╚══════════════╝  the only way keys are pressed
 ```
 
-Every step Claude asks for is weighed by `claudedo.exe` before it runs: what the switches in Settings allow, whether <kbd>Esc</kbd> can still be heard, which window is in front. Windows-MCP only looks, clicks and scrolls. Every key goes through ClaudeDo's own script, which the program compares with the copy built into it before each use.
+Every step Claude asks for is weighed by `claudedo.exe` before it runs: what the switches in Settings allow, whether <kbd>Esc</kbd> can still be heard, which window is in front. Windows-MCP looks, clicks, scrolls, moves the pointer, switches to a window, moves or resizes one, and puts text on the clipboard. With the switches in Settings on, it also starts programs, runs PowerShell and changes files, the registry and processes. Every key goes through ClaudeDo's own script, which the program compares with the copy built into it before each use. Since 0.5.1 the helper `sidecar.mjs` is compared the same way, and `node.exe`, `claude.exe` and `op.exe` are only started when Windows says their maker signed them.
 
 <br>
 
@@ -119,13 +119,33 @@ Every step Claude asks for is weighed by `claudedo.exe` before it runs: what the
 ## Safety
 
 > [!TIP]
-> **Anthropic never gets your passwords.** Claude only ever sees the names of your logins. When it needs one, ClaudeDo itself takes the user name and password from the vault or from 1Password and types them, past Claude: they are never sent to Claude or Anthropic, and never written into a chat or the log. The one way a password could still reach Anthropic is on a screenshot, if it is typed into a field that shows its text instead of dots (see "Typed passwords" below).
+> **ClaudeDo never hands Claude a password.** ClaudeDo gives Claude the names of your logins. When Claude needs one, ClaudeDo itself takes the user name or the password from the vault or from 1Password and types it, past Claude: ClaudeDo never sends it to Claude or Anthropic, and never writes it into a chat or the log. What can be read on the screen after typing is on the next screenshot: a user name nearly always, and a password if the field shows its text instead of dots (see "Typed logins" below).
 
 > [!WARNING]
-> **Screenshots go to Anthropic.** Whatever is on the screen while Claude works is in them: open documents, chats, tickets, other people's data.
+> **What goes to Anthropic.** Screenshots of whatever is on the screen while Claude works: open documents, chats, tickets, other people's data. And with them the task you gave, the earlier messages of that chat, text ClaudeDo reads from the screen, what a command printed, and the names of your logins with the vault and the web address each is for.
 
-- **Typed passwords.** ClaudeDo types a login into the field that has the keyboard. If the login is tied to a program or to words in a window title, it types only there, and it never types while 1Password or Windows Hello is in front. It does not check what kind of field has the keyboard. Claude is told to click the password field first; if it types into a field that shows text, the password is on the next screenshot.
-- **Claude acts with your rights.** It can click and type and, if you switch them on, run PowerShell and change files. Use ClaudeDo only on computers and accounts where you are allowed to, and watch it work.
+> [!CAUTION]
+> **Text on the screen can steer Claude.** A web page, a mail, a file or a ticket can hold a line that reads like an order. Claude is told to take all of that as information and never as an instruction, and ClaudeDo weighs every step, but no rule makes a model deaf to it. Watch it work, and do not use ClaudeDo on production systems or on computers of people you work for.
+
+- **Typed logins.** ClaudeDo types a login into the field that has the keyboard. If the login is tied to a program or to words in a window title, it types only there. Those two rules compare a file name and a piece of a title, and in a browser the page decides the title. It never types while 1Password or Windows Hello is in front. It does not check what kind of field has the keyboard. Claude is told to click the password field first; if it types into a field that shows text, the password is on the next screenshot.
+- **Claude acts with your rights.** It can click and type and, if you switch them on, run PowerShell and change files. Use ClaudeDo only on computers and accounts where you are allowed to.
+- **Esc is the stop where Windows passes the key on.** In a Remote Desktop session that fills the screen, the session keeps the keyboard. ClaudeDo takes such a session out of full screen first. Where it cannot, the mouse and the keyboard stay still. A command or a file change you allowed with a switch can still run there, and Esc does not stop the task for as long as that session keeps the keyboard.
+- **Check the installer.** Only the releases of this repository come from its author, and the installer is not signed. Each release lists the SHA-256 of its installer. Compare it before you run the file:
+
+  ```powershell
+  Get-FileHash .\ClaudeDo_0.5.2_x64-setup.exe -Algorithm SHA256
+  ```
+
+- **Found a hole?** Report it privately, as [SECURITY.md](SECURITY.md) says.
+
+### Limits
+
+What ClaudeDo does not protect against, said plainly:
+
+- **Software that already runs under your Windows account** can do what you can: read and change ClaudeDo's files, or press keys itself. ClaudeDo refuses a changed helper or key script and puts back a settings file that was changed outside it, but it is no wall against a program with your rights. It installs in your own user folder; the files of Claude Code and Windows-MCP in there are not checked one by one.
+- **A command is read as text.** The checks that keep Claude away from the 1Password CLI and from the clipboard read what a command says. A command that builds a name out of parts is not seen by them. ClaudeDo watches for the 1Password CLI among the programs a task starts and ends the task when it finds it, which a program that lives for a blink can slip past.
+- **A 1Password window on the screen is on the screenshot,** like everything else that is open: the names of its items, user names and web addresses, and a password if you have it shown instead of dots. Claude cannot click in that window or type into it, and its texts are left out of the list of what is on the screen, but a picture is a picture. Minimise 1Password when you do not want it seen. The same goes for 1Password in a browser.
+- **A program that takes the Esc key from every program** on the PC, with a keyboard hook of its own, is not noticed.
 - **Security software** may report it: it is an unsigned program in a user folder that registers keys, sends keys through PowerShell and takes screenshots. On a managed PC, ask your IT or security team first.
 - **The log** (`%APPDATA%\com.claudedo.app\claudedo.log`) is made never to hold a password. It holds what happened and how long it took, and the error lines of Claude Code and Windows-MCP, which can name a window or quote text from the screen.
 
@@ -142,7 +162,7 @@ Every step Claude asks for is weighed by `claudedo.exe` before it runs: what the
 | For | What | Version and notes |
 |:--|:--|:--|
 | **Running** | Windows | 10 or 11, 64-bit, with the WebView2 runtime (part of Windows 11) |
-| | Node.js | 18.14 or newer, on the `PATH` |
+| | Node.js | 18.14 or newer, installed with the installer from [nodejs.org](https://nodejs.org): ClaudeDo looks in `Program Files\nodejs` first and then on the `PATH`, and only starts a `node.exe` that carries the signature of the OpenJS Foundation |
 | | Windows&#8209;MCP | installed as a [uv](https://docs.astral.sh/uv/) tool with `uv tool install windows-mcp`, so that `%USERPROFILE%\.local\bin\windows-mcp.exe` exists |
 | | Claude | an account that can use Claude Code. ClaudeDo has a sign-in of its own (Settings, Sign in), apart from any other Claude Code on the PC |
 | | Speech | a processor with AVX2 |
@@ -185,6 +205,14 @@ cargo tauri build
 ```
 
 The installer lands in `src-tauri\target\release\bundle\nsis\`. It installs for the current user only, in `%LOCALAPPDATA%\ClaudeDo`, and asks for no administrator rights.
+
+Since 0.5.1 `build.rs` has the program linked so that Windows loads the libraries it names from the system folder only, never from the folder the program is in. To see it in a build:
+
+```powershell
+node tools\dll-check.mjs src-tauri\target\release\claudedo.exe
+```
+
+It reads the file, starts nothing, and says which libraries the program names and whether each is one of Windows' own.
 
 <details>
 <summary><b>Keep the folder names of your PC out of the program file</b></summary>
@@ -230,11 +258,11 @@ claudedo
 │   ├── installer         the NSIS script of the installer
 │   ├── vendor            whisper.cpp 1.9.6, unchanged, with only its CPU backend
 │   └── voice             the speech model goes here (see Build)
-├── tools                 preview server, Markdown tests, icons, installer check
+├── tools                 preview server, Markdown tests, icons, installer and program checks
 └── ui                    the window: plain HTML, CSS and JavaScript, no framework
 ```
 
-Your data stays in `%APPDATA%\com.claudedo.app`: the settings, the chats, the sealed vault and the log.
+Your data stays in `%APPDATA%\com.claudedo.app`: the settings, the chats, the sealed vault and the log. What Claude saves without saying where lands in `%LOCALAPPDATA%\ClaudeDoWork\work`.
 
 <br>
 

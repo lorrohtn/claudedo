@@ -18,8 +18,9 @@ const ABOUT_FORGETTING = 'ClaudeDo keeps the vault password nowhere. If you forg
   + 'A few words in a row make a good one.';
 const ABOUT_LOCKED = 'Claude cannot use a login until you unlock the vault. It locks again when ClaudeDo closes.';
 const ABOUT_OPEN = 'Open until ClaudeDo closes or you lock it. Claude can have a login typed. It can never unlock the vault.';
-const ABOUT_NAMES = 'Claude only ever gets the names. When it asks, ClaudeDo types the user name or the password itself. '
-  + 'Neither goes to Claude, into a chat or back onto this page.';
+const ABOUT_NAMES = 'ClaudeDo gives Claude the names, never what is in a login. When Claude asks, ClaudeDo types the user name or the password itself, '
+  + 'and neither goes into a chat or back onto this page. ClaudeDo does not look at the field it types in: what can be read on the screen after that, Claude sees. '
+  + 'That is a user name nearly always, and a password in any field that shows what is typed.';
 const ABOUT_WHERE = 'ClaudeDo types a login wherever Claude put the keyboard. Name a program, or words from a window title, to keep a login to that one.';
 const ABOUT_EMPTYING = 'Deletes every login, the vault password and the link with 1Password. This is the way out when the vault password is lost. Nothing in the vault can be got back. 1Password itself is not touched.';
 const BROKEN = 'This login does not open. It was sealed under another Windows account, another PC or another vault password, or it was changed outside ClaudeDo. '

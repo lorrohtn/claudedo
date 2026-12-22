@@ -20,6 +20,18 @@ const LONGEST = 60000;
 const REACH = 2000;
 /** Lists in lists and quotes in quotes are followed this deep. Below that the text is shown as written. */
 const DEEPEST = 8;
+/**
+ * A line longer than this is no title, no rule and no line of dashes under
+ * the head of a table: it is text. The patterns for those three are only
+ * tried on lines up to this length, so what they cost stays small whatever a
+ * line holds (since 0.5.1; before, one long line of spaces in an answer could
+ * keep the window busy for minutes, each time that chat was opened).
+ */
+const WIDEST = 1000;
+/** A table has this many columns at the most. A wider one is shown as written. */
+const MOST_COLUMNS = 40;
+/** And this many cells. The rows after that are shown as written. */
+const MOST_CELLS = 6000;
 
 const FENCE = /^( {0,3})(`{3,}|~{3,})(.*)$/;
 const TITLE = /^ {0,3}(#{1,6})[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$/;
@@ -35,10 +47,19 @@ const ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", '#39': "'",
 
 const indentOf = (line) => line.length - line.trimStart().length;
 const blank = (line) => !line.trim();
+/** The title on this line, when it is one. */
+const titleOf = (line) => (line.length <= WIDEST ? TITLE.exec(line) : null);
+/** Is this line a rule? */
+const isRule = (line) => line.length <= WIDEST && RULE.test(line);
 
-/** The text as lines, with a tab at the start of a line counted as four spaces. */
+/**
+ * The text as lines, with a tab at the start of a line counted as four
+ * spaces. Every sign that ends a line counts, the two of Unicode among them
+ * (U+2028 and U+2029): left inside a line, those two made the pattern for a
+ * title try every way to split that line.
+ */
 function linesOf(text) {
-  return text.replace(/\r\n?/g, '\n').split('\n').map((line) => line.replace(/^[ \t]+/, (lead) => lead.replace(/\t/g, '    ')));
+  return text.replace(/\r\n?|[\u2028\u2029]/g, '\n').split('\n').map((line) => line.replace(/^[ \t]+/, (lead) => lead.replace(/\t/g, '    ')));
 }
 
 /** Lines shown as they were written. */
@@ -294,7 +315,9 @@ function cellsOf(line) {
 
 /** Is this line the head of a table: cells, and under it a line of dashes with as many cells? */
 function headsTable(line, next) {
-  return line.includes('|') && next !== undefined && next.includes('-') && DIVIDER.test(next) && cellsOf(line).length === cellsOf(next).length;
+  if (!line.includes('|') || next === undefined || !next.includes('-') || next.length > WIDEST || !DIVIDER.test(next)) return false;
+  const columns = cellsOf(line).length;
+  return columns <= MOST_COLUMNS && columns === cellsOf(next).length;
 }
 
 /** A numbered item and a bulleted one are different lists, and so are - and *. */
@@ -302,8 +325,8 @@ const kindOf = (marker) => (/\d/.test(marker) ? marker.slice(-1) : marker);
 
 /** Does this line end the paragraph above it by starting something else? */
 function startsBlock(line, next) {
-  if (fenceOf(line) || RULE.test(line) || QUOTE.test(line) || headsTable(line, next)) return true;
-  const title = TITLE.exec(line);
+  if (fenceOf(line) || isRule(line) || QUOTE.test(line) || headsTable(line, next)) return true;
+  const title = titleOf(line);
   if (title && title[2]) return true;
   const item = ITEM.exec(line);
   // in the middle of a paragraph a number only starts a list when it is 1:
@@ -324,7 +347,7 @@ function listAt(lines, at, depth) {
     let j = i;
     while (j < lines.length && blank(lines[j])) j += 1;
     const item = j < lines.length ? ITEM.exec(lines[j]) : null;
-    if (!item || item[1].length !== base || kindOf(item[2]) !== kind || RULE.test(lines[j])) break;
+    if (!item || item[1].length !== base || kindOf(item[2]) !== kind || isRule(lines[j])) break;
     // the item: its own line, and everything that is indented under it
     const text = base + item[2].length + 1;
     const body = [item[3] || ''];
@@ -359,7 +382,9 @@ function tableAt(lines, at) {
   const cell = (tag) => (text, n) => h(tag, { 'data-align': sides[n] }, inline(text));
   const rows = [];
   let i = at + 2;
-  while (i < lines.length && !blank(lines[i]) && lines[i].includes('|')) {
+  // a table of more cells than any report has ends here: its other rows follow as text
+  const most = Math.max(1, Math.floor(MOST_CELLS / head.length));
+  while (i < lines.length && rows.length < most && !blank(lines[i]) && lines[i].includes('|')) {
     const cells = cellsOf(lines[i]).slice(0, head.length);
     while (cells.length < head.length) cells.push('');
     rows.push(h('tr', null, cells.map(cell('td'))));
@@ -394,7 +419,7 @@ function blocks(lines, depth) {
       continue;
     }
 
-    const title = TITLE.exec(line);
+    const title = titleOf(line);
     if (title && title[2]) {
       const level = title[1].length;
       out.push(h('div.md__h', { role: 'heading', 'aria-level': level, 'data-level': level }, inline(title[2])));
@@ -402,7 +427,7 @@ function blocks(lines, depth) {
       continue;
     }
 
-    if (RULE.test(line)) {
+    if (isRule(line)) {
       out.push(h('div.md__rule', { role: 'separator' }));
       i += 1;
       continue;
