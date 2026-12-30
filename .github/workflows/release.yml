@@ -19,7 +19,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
       WINDOWS: v0.5.2-windows
-      MAC: v0.5.2-macos
+      MAC: v0.5.3-macos
     steps:
       - name: Two releases
         run: |
@@ -32,7 +32,7 @@ jobs:
 
           ## 🪟 [Download for Windows](https://github.com/lorrohtn/claudedo/releases/download/v0.5.2-windows/ClaudeDo_0.5.2_x64-setup.exe)
 
-          Windows 10 or 11, 64-bit. On a Mac? Take [ClaudeDo for macOS](https://github.com/lorrohtn/claudedo/releases/tag/v0.5.2-macos).
+          Windows 10 or 11, 64-bit. On a Mac? Take [ClaudeDo for macOS](https://github.com/lorrohtn/claudedo/releases/tag/v0.5.3-macos).
 
           > [!IMPORTANT]
           > ClaudeDo is unofficial and not affiliated with Anthropic. It lets an AI model act on your computer, and screenshots of your screen go to Anthropic while it works. Read [Safety](https://github.com/lorrohtn/claudedo#safety) first, and on a managed computer ask your IT or security team before you install it.
