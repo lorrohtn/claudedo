@@ -1336,8 +1336,8 @@ fn system_rules(switches: Tools, screens: usize, watch: bool, own: &str) -> Stri
     // How a wait ends is the user's switch: with it on ClaudeDo watches the
     // screen and ends the wait when the screen is ready (`Listener::wait`).
     let waiting = if watch {
-        "- wait is for what really takes long: a logon, a program that starts, a page that loads, an installer, a command that runs on. Give it the longest the thing may take, sixty seconds at the most. A generous time costs nothing: ClaudeDo watches the screen while you wait, and the wait is over as soon as the screen has changed and stands still again. Put it right after the action that starts the thing, in the same message, and the look after it: the action, wait, Screenshot.\n\
-- When you know which text shows that the thing is done, such as Done, Completed, Ready, a result line or the prompt that comes back, give it as until_text: the wait then goes on through screens that change on the way, and ends the moment that text is on the screen once more than it was before your last action. So give a text that is not on the screen yet, and never one you typed yourself. When the text does not come, the wait ends as failed and the steps after it in that message that act on the PC are not done. read_text after it is often enough to see the result.\n\
+        "- wait is for what really takes long: a logon, a program that starts, a page that loads, an installer, a command that runs on. Give it the longest the thing may take, 240 seconds at the most. A generous time costs nothing: ClaudeDo watches the screen while you wait, and the wait is over as soon as the screen has changed and stands still again. The first wait after an action ends after a minute when nothing changes, so that you look whether the action did anything. When it did, and the thing just takes long, wait again with 240 seconds instead of many short waits. Put it right after the action that starts the thing, in the same message, and the look after it: the action, wait, Screenshot.\n\
+- When you know which text shows that the thing is done, such as Done, Completed, Ready, a result line or the prompt that comes back, give it as until_text: the wait then goes on through screens that change on the way, and ends the moment that text is on the screen once more than it was before your last action. So give a text that is not on the screen yet, and never one you typed yourself. When the text does not come and the screen stands still, the wait ends sooner, for you to look: the thing may be done all the same. When the text does not come, the wait ends as failed and the steps after it in that message that act on the PC are not done. read_text after it is often enough to see the result.\n\
 - wait tells you how it ended. It ended early: the screen changed and came to rest, so look, and when what you waited for is not there yet, wait again. It took its full time while the screen was still changing: look, and wait again. It took its full time and nothing changed: nothing happened on the screen in that time, so look before you decide anything.\n"
     } else {
         "- wait is for what really takes long: a logon, a program that starts, a page that loads, an installer, a command that runs on. It takes exactly the seconds you give it, sixty at the most: give it what the thing takes and no more. Put it right after the action that starts the thing, in the same message, and the look after it: the action, wait, Screenshot.\n"
@@ -1680,6 +1680,8 @@ struct Waited {
     readings: u32,
     /// Why the text Claude waited for was not looked for, when it was not.
     unread: Option<&'static str>,
+    /// That text did not come, but it was on the screen already.
+    there: bool,
 }
 
 impl Waited {
@@ -1711,6 +1713,9 @@ fn shoot() -> Shot {
         Some(picture) => Shot::Taken(picture),
     }
 }
+
+/// What Claude is told when the text it waits for was on the screen before.
+const THERE_ALREADY: &str = " That text is on the screen, but it was there already before your last action. Look whether it is what you waited for.";
 
 /// The system that reads the screen, as Claude is told of it.
 const SYSTEM: &str = if cfg!(windows) { "Windows" } else { "macOS" };
@@ -2062,7 +2067,7 @@ impl Listener {
         if ground.is_none() && (!self.watch || self.acted.is_none()) {
             // nothing was done yet: ClaudeDo's own window may still be in front
             let unread = until.map(|_| if self.watch { UNSEEN_TEXT } else { UNWATCHED_TEXT });
-            return self.pause(asked).then(|| Waited { end: watch::End::Unwatched, took: began.elapsed(), far, pictures, readings, unread });
+            return self.pause(asked).then(|| Waited { end: watch::End::Unwatched, took: began.elapsed(), far, pictures, readings, unread, there: false });
         }
         // what is left of the moment in which a small change is the echo of
         // what Claude did last
@@ -2090,6 +2095,8 @@ impl Listener {
         // console scrolled on.
         let mut unread = None;
         let mut found = false;
+        // the text is on the screen, and was there before Claude's last action
+        let mut there = false;
         let mut before: Option<Vec<String>> = None;
         // when the screen was last read, and the picture that was read
         let mut read_at: Option<(Duration, watch::Picture)> = None;
@@ -2177,6 +2184,7 @@ impl Listener {
                         readings += 1;
                         match ocr::read(ocr::Source::Picture(now.clone()), asked.saturating_sub(at), &alive, false) {
                             Ok(lines) => {
+                                there = ocr::count(&lines, text) > 0;
                                 match &before {
                                     Some(then) => found = ocr::rose(then, &lines, text),
                                     None => {
@@ -2208,6 +2216,10 @@ impl Listener {
                 }
             }
             last = Some(now);
+            // waiting on without a look is of no use: Claude is told so
+            if vigil.as_ref().is_some_and(|vigil| vigil.idle(at, again, until.filter(|_| unread.is_none()).map(|_| there))) {
+                break;
+            }
             if !self.pause(watch::EVERY.min(asked.saturating_sub(began.elapsed()))) {
                 return None;
             }
@@ -2244,6 +2256,7 @@ impl Listener {
                     match ocr::read(ocr::Source::Picture(now.clone()), left, &alive, false) {
                         Ok(lines) => {
                             found = ocr::rose(then, &lines, text);
+                            there = ocr::count(&lines, text) > 0;
                             read_at = Some((began.elapsed(), now.clone()));
                         }
                         Err(_) if !self.alive() => return None,
@@ -2283,7 +2296,7 @@ impl Listener {
         // the screen as it is now is what the next wait is measured against
         self.ground = last.or(ground);
         self.again = self.again.saturating_add(1);
-        Some(Waited { end, took: began.elapsed(), far, pictures, readings, unread })
+        Some(Waited { end, took: began.elapsed(), far, pictures, readings, unread, there: there && matches!(end, watch::End::Missing { .. }) })
     }
 
     /// Hold a look back until the screen has answered what Claude did last:
@@ -2704,6 +2717,8 @@ impl Listener {
                 // its picture shows the screen as it is after the wait.
                 if let Some(asked) = policy::wait_of(tool, &input) {
                     let until = policy::until_of(&input);
+                    // a wait nobody watches goes by the clock, and never longer than a minute
+                    let asked = if self.watch && (self.acted.is_some() || self.ground.is_some()) { asked } else { asked.min(watch::IDLE) };
                     let Some(waited) = self.wait(asked, until.as_deref()) else { return };
                     self.tally.waits.add(waited.end, asked, waited.took);
                     // numbers and how it ended, nothing of what was on the screen or of the text
@@ -2713,13 +2728,16 @@ impl Listener {
                         seconds(asked),
                         waited.end.logged(),
                         waited.pictures,
-                        if until.is_some() { format!(", {} readings, for a text", waited.readings) } else { String::new() },
+                        if until.is_some() { format!(", {} readings, for a text{}", waited.readings, if waited.there { " that was there already" } else { "" }) } else { String::new() },
                         if waited.far { ", remote desktop in front" } else { "" }
                     ));
                     if self.waits.len() >= WAITS_KEPT {
                         self.waits.remove(0);
                     }
                     let mut told = waited.end.told(asked, waited.took);
+                    if waited.there {
+                        told.push_str(THERE_ALREADY);
+                    }
                     if let Some(why) = waited.unread {
                         told = format!("{told} {why}");
                     }
@@ -3909,7 +3927,7 @@ mod tests {
         assert!(rules.contains("never put a wait before a look out of habit"));
         // waiting is for what takes long: Claude names the longest, ClaudeDo ends it when the screen is ready
         assert!(rules.contains("wait is for what really takes long"));
-        assert!(rules.contains("Give it the longest the thing may take, sixty seconds at the most"));
+        assert!(rules.contains("Give it the longest the thing may take, 240 seconds at the most"));
         assert!(rules.contains("the wait is over as soon as the screen has changed and stands still again"));
         assert!(rules.contains("the action, wait, Screenshot"));
         // an early end is no proof that the thing is there, and a slow answer is no reason to act twice
@@ -3958,7 +3976,7 @@ mod tests {
         assert!(!rules.contains("This PC has"));
         // what the rules promise is what the gate does
         assert_eq!((NEAR_SETTLE, FAR_SETTLE), (Duration::from_millis(600), Duration::from_secs(1)));
-        assert_eq!((policy::SHORTEST_WAIT, policy::LONGEST_WAIT), (0.5, 60.0));
+        assert_eq!((policy::SHORTEST_WAIT, policy::LONGEST_WAIT), (0.5, 240.0));
     }
 
     #[test]
