@@ -218,7 +218,7 @@ async function run(job) {
           ? 'Wait for something that takes long: a logon, a program that starts, a page that loads, a command that runs on. ClaudeDo does the waiting, for exactly the seconds you give.'
           : 'Wait for something that takes long: a logon, a program that starts, a page that loads, a command that runs on. ClaudeDo does the waiting and tells you how long it took and how it ended. With until_text the wait ends the moment that text is on the screen, read by ' + SYSTEM + ' itself.',
         {
-          seconds: z.number().min(0.5).max(60).describe('The longest the wait may take, in seconds: from 0.5 to 60'),
+          seconds: z.number().min(0.5).max(job.watch === false ? 60 : 240).describe('The longest the wait may take, in seconds: from 0.5 to ' + (job.watch === false ? 60 : 240)),
           ...(job.watch === false
             ? {}
             : {
@@ -361,9 +361,9 @@ async function run(job) {
     permissionMode: 'dontAsk',
     hooks: {
       // The gate answers within seconds, but for ClaudeDo's own wait: that is
-      // done at the gate itself and takes sixty seconds at the most, so the
+      // done at the gate itself and takes four minutes at the most, so the
       // gate gets twice that.
-      PreToolUse: [{ hooks: [gate], onFailure: 'block', timeout: 120 }],
+      PreToolUse: [{ hooks: [gate], onFailure: 'block', timeout: 480 }],
       PostToolUse: [{ hooks: [after(true)] }],
       PostToolUseFailure: [{ hooks: [after(false)] }],
     },

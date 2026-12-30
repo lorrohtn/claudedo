@@ -304,6 +304,13 @@ pub fn echo(far: bool) -> Duration {
     }
 }
 
+/// How long the screen stands still, changed and without the text Claude waits
+/// for, before the first wait after an action ends.
+const SETTLED: Duration = Duration::from_secs(15);
+/// The same for a wait after that; and how long the first wait after an action
+/// lasts at the most when nothing on the screen changes.
+pub const IDLE: Duration = Duration::from_secs(60);
+
 /// How a wait ended.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum End {
@@ -338,6 +345,16 @@ fn span(time: Duration) -> String {
     }
 }
 
+/// How long a wait took that ended without what Claude waited for: all of its
+/// time, or less where waiting on without a look was of no use (`Vigil::idle`).
+fn full(asked: Duration, took: Duration) -> String {
+    if took + Duration::from_secs(1) < asked {
+        format!("{} of the {} you allowed, and stopped there for you to look", span(took), span(asked))
+    } else {
+        format!("the full {}", span(asked))
+    }
+}
+
 impl End {
     /// What Claude reads when the wait is over. `asked`: how long it allowed,
     /// `took`: how long the wait lasted.
@@ -347,13 +364,13 @@ impl End {
             End::Ready { small: true } => {
                 format!("Waited {} of the {} you allowed: a small part of the screen changed and it stands still again. That may be only a step on the way.", span(took), span(asked))
             }
-            End::Unchanged => format!("Waited the full {}: nothing on the screen changed in that time.", span(asked)),
+            End::Unchanged => format!("Waited {}: nothing on the screen changed in that time.", full(asked, took)),
             End::Changing => format!("Waited the full {}: the screen was still changing at the end.", span(asked)),
             End::Unwatched => format!("Waited {}.", span(asked)),
             End::Found if took > asked => format!("Waited the full {} and read the screen once more at the end: the text you waited for is on the screen now.", span(asked)),
             End::Found => format!("Waited {} of the {} you allowed: the text you waited for is on the screen now.", span(took), span(asked)),
-            End::Missing { changed: true } => format!("Waited the full {}: the text you waited for did not appear, though the screen changed.", span(asked)),
-            End::Missing { changed: false } => format!("Waited the full {}: the text you waited for did not appear, and nothing on the screen changed.", span(asked)),
+            End::Missing { changed: true } => format!("Waited {}: the text you waited for did not appear, though the screen changed.", full(asked, took)),
+            End::Missing { changed: false } => format!("Waited {}: the text you waited for did not appear, and nothing on the screen changed.", full(asked, took)),
             End::Unread => format!("Waited the full {}: Windows did not finish reading the screen in that time, so it is not known whether the text came. Look at the screen.", span(asked)),
         }
     }
@@ -465,6 +482,25 @@ impl Vigil {
     /// Has the screen changed since the wait began, as far as this wait knows?
     pub fn changed(&self) -> bool {
         self.changed
+    }
+
+    /// Is it of no use to wait on without a look (since 0.5.3)? `at`: how long
+    /// the wait has lasted. `again`: how many waits came before this one
+    /// without Claude doing anything in between. `text`: Claude waits for a
+    /// text, and whether that text is on the screen already, not as a new one.
+    ///
+    /// The first wait after an action stops after a minute in which nothing
+    /// happened, and a wait for a text soon after the screen came to rest
+    /// without it: the text may have been read wrong, or was there before. So
+    /// Claude looks once. When it then waits again, it knows what it waits for.
+    pub fn idle(&self, at: Duration, again: u32, text: Option<bool>) -> bool {
+        let still = at.saturating_sub(self.moved.unwrap_or_default());
+        let settled = text.is_some_and(|there| self.changed || there);
+        if settled {
+            still >= if again == 0 { SETTLED } else { IDLE }
+        } else {
+            again == 0 && !self.changed && at >= IDLE
+        }
     }
 
     /// How this wait ended. `early`: the last picture said the screen is ready.
@@ -1291,6 +1327,23 @@ mod tests {
         assert!(!vigil.see(MS(0), 9000, None).ready);
         assert!(!vigil.see(MS(900), 9000, Some(0)).ready);
         assert!(vigil.see(MS(1000), 9000, Some(0)).ready);
+    }
+
+    #[test]
+    fn a_wait_that_leads_nowhere_ends_for_a_look() {
+        let s = Duration::from_secs;
+        let vigil = |changed: bool, moved: u64| Vigil { changed, moved: Some(s(moved)), ..Vigil::new(false, 0, Duration::ZERO, 1000) };
+        // nothing happens after an action: a minute, and after a look as long as Claude asks
+        assert!(!vigil(false, 0).idle(s(59), 0, None) && vigil(false, 0).idle(s(60), 0, None));
+        assert!(!vigil(false, 0).idle(s(239), 1, None) && !vigil(false, 0).idle(s(239), 1, Some(false)));
+        // the screen came to rest without the text
+        assert!(!vigil(true, 10).idle(s(24), 0, Some(false)) && vigil(true, 10).idle(s(25), 0, Some(false)));
+        assert!(!vigil(true, 10).idle(s(69), 1, Some(false)) && vigil(true, 10).idle(s(70), 1, Some(false)));
+        // the text was there already
+        assert!(vigil(false, 0).idle(s(15), 0, Some(true)) && !vigil(false, 0).idle(s(15), 0, Some(false)));
+        // a screen that keeps moving is left its time
+        assert!(!vigil(true, 200).idle(s(201), 0, Some(false)));
+        assert_eq!(End::Unchanged.told(s(240), s(60)), "Waited 60 s of the 240 s you allowed, and stopped there for you to look: nothing on the screen changed in that time.");
     }
 
     #[test]

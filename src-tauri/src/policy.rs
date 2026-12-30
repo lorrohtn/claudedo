@@ -37,7 +37,10 @@ const BASE: [&str; 9] = ["Screenshot", "Snapshot", "DisplayInventory", "WaitFor"
 
 /// The shortest and the longest wait Claude may ask for, in seconds.
 pub const SHORTEST_WAIT: f64 = 0.5;
-pub const LONGEST_WAIT: f64 = 60.0;
+/// Four minutes since 0.5.3 (sixty seconds before): a long job then takes
+/// Claude one look where it took four. Not longer: what Claude read before is
+/// kept for it for five minutes, and reading it all again costs more than a look.
+pub const LONGEST_WAIT: f64 = 240.0;
 
 /// The engine's tools that use the mouse. They only run while the Esc key can
 /// be heard.
@@ -325,7 +328,7 @@ pub fn judge(tool: &str, input: &Value, switches: Tools) -> Verdict {
                 }
             }
             "wait" => match (wait_of(tool, input), input.get("until_text")) {
-                (None, _) => Verdict::Deny("A wait takes from half a second to sixty seconds. Give seconds as a number from 0.5 to 60.".into()),
+                (None, _) => Verdict::Deny("A wait takes from half a second to four minutes. Give seconds as a number from 0.5 to 240.".into()),
                 // a text of nothing but spaces is no text: a wait like any other
                 (Some(_), None | Some(Value::Null)) => look(),
                 (Some(_), Some(Value::String(text))) if text.trim().is_empty() && text.encode_utf16().count() <= MOST_UNTIL => look(),
@@ -396,6 +399,9 @@ pub fn judge(tool: &str, input: &Value, switches: Tools) -> Verdict {
     // shows no more than a paste does.
     if texts_under(input, &["command", "script", "content", "arguments", "args", "executable"]).iter().any(|text| reaches_clipboard(text)) {
         return Verdict::Deny(NO_CLIPBOARD_COMMAND.into());
+    }
+    if lists_programs(name, input) {
+        return look();
     }
     if let Some(mode) = app_mode {
         return match mode {
@@ -485,19 +491,31 @@ pub fn until_of(input: &Value) -> Option<String> {
     (!text.is_empty() && !text.chars().any(char::is_control)).then(|| text.to_string())
 }
 
+/// Does this call only ask which programs are open? On a Mac that is App
+/// without a name (mac-mcp.mjs): nothing is started and nothing changes on the
+/// screen. Until 0.5.3 it was refused as if it started a program.
+fn lists_programs(name: &str, input: &Value) -> bool {
+    cfg!(target_os = "macos")
+        && name == "App"
+        // nothing else may be in the call: no other mode, no program by its path
+        && input.as_object().is_some_and(|fields| fields.keys().all(|key| key == "mode" || key == "name"))
+        && input.get("mode").is_none_or(|mode| mode.is_null() || matches!(mode.as_str(), Some("launch" | "switch")))
+        && input.get("name").is_none_or(|name| name.is_null() || name.as_str().is_some_and(|name| name.trim().is_empty()))
+}
+
 /// Does this call start a program or bring another window to the front (App
 /// in a mode other than resize)? Where that window lands, and which part of
 /// it has the keyboard, is not known before a look: a mouse or keyboard step
 /// after it in the same message is not done (engine.rs, `AFTER_APP`).
 pub fn unsure_after(tool: &str, input: &Value) -> bool {
-    tool.strip_prefix(ENGINE) == Some("App") && input.get("mode").and_then(Value::as_str).unwrap_or("launch") != "resize"
+    tool.strip_prefix(ENGINE) == Some("App") && !lists_programs("App", input) && input.get("mode").and_then(Value::as_str).unwrap_or("launch") != "resize"
 }
 
 /// Does this call bring a window to the front that was there already (App
 /// in mode switch)? What it shows was there before Claude's action, so a
 /// wait for a text after it does not count that as new (engine.rs, `wait`).
 pub fn switches_to(tool: &str, input: &Value) -> bool {
-    tool.strip_prefix(ENGINE) == Some("App") && input.get("mode").and_then(Value::as_str) == Some("switch")
+    tool.strip_prefix(ENGINE) == Some("App") && !lists_programs("App", input) && input.get("mode").and_then(Value::as_str) == Some("switch")
 }
 
 /// The part of the screen read_text is to read, when it names one:
@@ -752,6 +770,7 @@ pub fn describe(tool: &str, input: &Value) -> (String, String) {
             None => "Read what is on the screen".into(),
         },
         "DisplayInventory" => "Which screens there are".into(),
+        "App" if lists_programs("App", input) => "Which programs are open".into(),
         "App" => {
             let target = short(text_of(input, "name").or(text_of(input, "executable")).unwrap_or("the active window"), 48);
             match text_of(input, "mode").unwrap_or("launch") {
@@ -859,15 +878,15 @@ mod tests {
             // WaitFor stays the engine's: it waits for a window or a text, not for a time
             assert!(engine_tools(switches).contains(&"WaitFor"));
             // a wait keeps its hands off, whatever is switched on
-            for seconds in [json!(0.5), json!(2), json!(7.5), json!(60)] {
+            for seconds in [json!(0.5), json!(2), json!(7.5), json!(60), json!(240)] {
                 assert_eq!(judge("mcp__claudedo__wait", &json!({ "seconds": seconds }), switches), look(), "{seconds}");
             }
             // and one that cannot be used is refused before anything waits
-            for input in [json!({}), json!({ "seconds": 0 }), json!({ "seconds": 0.4 }), json!({ "seconds": 61 }), json!({ "seconds": -3 }), json!({ "seconds": "5" }), json!({ "seconds": null }), json!({ "duration": 5 })] {
+            for input in [json!({}), json!({ "seconds": 0 }), json!({ "seconds": 0.4 }), json!({ "seconds": 241 }), json!({ "seconds": -3 }), json!({ "seconds": "5" }), json!({ "seconds": null }), json!({ "duration": 5 })] {
                 let Verdict::Deny(why) = judge("mcp__claudedo__wait", &input, switches) else {
                     panic!("{input} must be refused");
                 };
-                assert!(why.contains("0.5 to 60"), "{input}");
+                assert!(why.contains("0.5 to 240"), "{input}");
             }
         }
     }
@@ -1250,7 +1269,7 @@ mod tests {
         assert_eq!(wait_of("mcp__claudedo__wait", &json!({ "seconds": 0.5 })), Some(Duration::from_millis(500)));
         assert_eq!(wait_of("mcp__claudedo__wait", &json!({ "seconds": 60 })), Some(Duration::from_secs(60)));
         // a wait that is too short or too long is none, and so is one that names no time
-        for input in [json!({}), json!({ "seconds": 0 }), json!({ "seconds": 0.49 }), json!({ "seconds": 60.5 }), json!({ "seconds": 1e9 }), json!({ "seconds": -4 }), json!({ "seconds": "3" }), json!({ "seconds": null })] {
+        for input in [json!({}), json!({ "seconds": 0 }), json!({ "seconds": 0.49 }), json!({ "seconds": 240.5 }), json!({ "seconds": 1e9 }), json!({ "seconds": -4 }), json!({ "seconds": "3" }), json!({ "seconds": null })] {
             assert_eq!(wait_of("mcp__claudedo__wait", &input), None, "{input}");
         }
         // only ClaudeDo's own wait is one
@@ -1313,6 +1332,24 @@ mod tests {
         for keys in ["esc", "shift+esc", "ctrl+shift+esc", "enter", "win+r", ""] {
             assert!(!presses_win(&json!({ "keys": keys })), "{keys}");
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn asking_which_programs_are_open_starts_nothing() {
+        use serde_json::json;
+        let app = format!("{ENGINE}App");
+        for input in [json!({}), json!({ "name": "" }), json!({ "name": null, "mode": "launch" }), json!({ "mode": "switch" })] {
+            assert_eq!(judge(&app, &input, Tools::NONE), look(), "{input}");
+            assert!(!unsure_after(&app, &input) && !switches_to(&app, &input));
+            assert_eq!(describe(&app, &input).1, "Which programs are open");
+        }
+        // with a name it starts a program, which stays the user's switch
+        for input in [json!({ "executable": "/bin/sh" }), json!({ "mode": "other" }), json!({ "name": "Notes" }), json!({ "name": "Notes", "mode": "launch" }), json!({ "name": 5 })] {
+            assert!(matches!(judge(&app, &input, Tools::NONE), Verdict::Deny(_)), "{input}");
+        }
+        assert!(matches!(judge(&app, &json!({ "name": "1Password", "mode": "switch" }), Tools::NONE), Verdict::Deny(_)));
+        assert!(matches!(judge(&app, &json!({ "mode": "resize" }), Tools::NONE), Verdict::Allow { hands: true, .. }));
     }
 
     #[test]
