@@ -133,7 +133,7 @@ Every step Claude asks for is weighed by `claudedo.exe` before it runs: what the
 - **Check the installer.** Only the releases of this repository come from its author, and the installer is not signed. Each release lists the SHA-256 of its installer. Compare it before you run the file:
 
   ```powershell
-  Get-FileHash .\ClaudeDo_0.5.2_x64-setup.exe -Algorithm SHA256
+  Get-FileHash .\ClaudeDo_0.5.3_x64-setup.exe -Algorithm SHA256
   ```
 
 - **Found a hole?** Report it privately, as [SECURITY.md](SECURITY.md) says.
